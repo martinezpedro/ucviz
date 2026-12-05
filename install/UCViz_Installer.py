@@ -308,7 +308,9 @@ spec = A.App(
     name=APP_NAME,
     description="Unity Catalog lineage and access visualizer (read-only)",
     resources=[resource],
-    user_api_scopes=["sql"],
+    # sql: the Admin sign-in check (and viewer mode); genie: show Genie space
+    # names the app's service principal can't see, using the user's own access.
+    user_api_scopes=["sql", "genie"],
 )
 
 try:
@@ -350,8 +352,8 @@ cfg["settings_path"] = SETTINGS_PATH
 cfg.pop("enable_external_source_writes", None)
 
 # Runtime settings: keep what admins saved in the app unless reset_settings=yes.
-RUNTIME_KEYS = ("catalogs", "max_hops", "max_graph_tables", "layer_rules",
-                "tag_roles", "high_sensitivity_values")
+RUNTIME_KEYS = ("catalogs", "max_hops", "max_graph_tables", "lineage_days",
+                "layer_rules", "tag_roles", "high_sensitivity_values")
 try:
     w.workspace.get_status(SETTINGS_PATH)
     settings_exist = True
@@ -434,6 +436,10 @@ for sql, why in [
     (f"GRANT SELECT ON TABLE system.access.table_lineage TO {sp}", "SELECT table_lineage"),
     (f"GRANT SELECT ON TABLE system.access.column_lineage TO {sp}", "SELECT column_lineage"),
     (f"GRANT USE SCHEMA ON SCHEMA system.information_schema TO {sp}", "USE SCHEMA system.information_schema"),
+    # Names of the jobs and pipelines that write/read tables (lineage shows IDs only).
+    (f"GRANT USE SCHEMA ON SCHEMA system.lakeflow TO {sp}", "USE SCHEMA system.lakeflow"),
+    (f"GRANT SELECT ON TABLE system.lakeflow.jobs TO {sp}", "SELECT lakeflow.jobs"),
+    (f"GRANT SELECT ON TABLE system.lakeflow.pipelines TO {sp}", "SELECT lakeflow.pipelines"),
 ]:
     grant(sql, why, SYSTEM_WHO)
 
@@ -539,6 +545,20 @@ obo_hint = ("<p><b>On-behalf-of-user mode:</b> queries run as each signed-in use
             "each user also needs <code>SELECT</code> on <code>system.access.table_lineage</code> "
             "(and <code>USE</code> on <code>system</code> / <code>system.access</code>); without it "
             "lineage falls back to the real-time API.</p>") if QUERY_IDENTITY == "viewer" else ""
+optional_sql = "\n".join([
+    f"GRANT USE SCHEMA ON SCHEMA system.data_classification TO {sp};",
+    f"GRANT SELECT ON TABLE system.data_classification.results TO {sp};",
+    f"GRANT USE SCHEMA ON SCHEMA system.data_quality_monitoring TO {sp};",
+    f"GRANT SELECT ON TABLE system.data_quality_monitoring.table_results TO {sp};",
+    f"GRANT USE SCHEMA ON SCHEMA system.storage TO {sp};",
+    f"GRANT SELECT ON TABLE system.storage.table_metrics_history TO {sp};",
+])
+optional_hint = ("<h3>Optional — extra Table Health signals</h3><p>An account admin can run "
+                 "these to let Table Health use Databricks Data Classification results (instead "
+                 "of column names), data-quality anomaly results, and table sizes. Not run "
+                 "automatically: the classification and data-quality tables hold sample data "
+                 "values (UCViz never reads them), so agree it with your security team first.</p>"
+                 f"<pre>{optional_sql}</pre>")
 demo_hint = ("<p><b>Demo data:</b> in the app pick catalog <code>ucviz_demo_gold</code> (or the "
              "<code>ucviz_demo_gold</code> schema) → <code>customer_360</code>. Lineage can take a few "
              "minutes to appear the first time.</p>") if DEMO else ""
@@ -550,6 +570,7 @@ displayHTML(f"""
 <p>First check: in the app, <b>Settings → Admin → Connection Test</b> — every line should say <b>Granted</b>.
 Users: <b>Help → User Guide</b> in the app.</p>
 {todo}
+{optional_hint}
 <h3>What was done</h3>
 <table border="1" cellpadding="6" style="border-collapse:collapse">
 <tr><th>Step</th><th>Status</th><th>Detail</th></tr>{rows}</table>

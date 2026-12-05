@@ -14,7 +14,12 @@ import streamlit as st
 
 from modules import ui
 from modules.access_scope import visible_catalogs
-from modules.db import load_config, viewer_email
+from modules.db import (
+    _forwarded_email,
+    load_config,
+    viewer_email,
+    viewer_member_groups,
+)
 from modules.icons import icon
 from modules.permissions_lookup import (
     LEVEL_CATALOG,
@@ -66,6 +71,23 @@ def _picker_sources(viewer: str, catalogs: tuple[str, ...]):
 @st.cache_data(ttl=600, show_spinner=False)
 def _user_groups(user: str) -> list[str]:
     return user_groups(user)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _group_grantees(viewer: str, catalogs: tuple[str, ...]) -> list[str]:
+    """Every group that holds a grant in the covered catalogs."""
+    directory, known, _ = _picker_sources(viewer, catalogs)
+    lookup = build_principal_lookup(directory)
+    names = set(known) | {p["grantee"] for p in directory}
+    return sorted(g for g in names
+                  if classify_principal(g, lookup) == TYPE_GROUP
+                  and g != "account users")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _my_groups(viewer: str, groups: tuple[str, ...]):
+    # Keyed on the viewer: runs with the viewer's own token.
+    return viewer_member_groups(list(groups))
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -185,15 +207,34 @@ def main():
                 help="Every user is implicitly in `account users`. Off by "
                      "default: on a shared metastore it matches most catalogs.")
         if via_groups:
-            found = _user_groups(grantee)
-            for g in found:
-                grantees.setdefault(g, f"group: {g}")
-            if not found:
-                st.caption("No group memberships could be read for this user, "
-                           "so this shows direct access only. Either the user "
-                           "is in no groups, or the app's service principal "
-                           "can't read group membership (re-run the installer "
-                           "with make_sp_workspace_admin = yes to allow it).")
+            me = (_forwarded_email() or "").lower()
+            nested = None
+            if me and grantee.lower() == me:
+                # Looking at yourself: check every group that holds a grant
+                # with your own token — nested groups included.
+                with st.spinner("Checking your group memberships…"):
+                    nested = _my_groups(viewer, tuple(_group_grantees(
+                        viewer, tuple(catalogs))))
+            if nested is not None:
+                for g in nested:
+                    grantees.setdefault(g, f"group: {g}")
+                st.caption("Your own access: group memberships checked with "
+                           "your sign-in, including groups inside groups.")
+            else:
+                found = _user_groups(grantee)
+                for g in found:
+                    grantees.setdefault(g, f"group: {g}")
+                if found:
+                    st.caption("Direct group memberships only — groups inside "
+                               "groups aren't followed for other users. Look "
+                               "yourself up to see your full, nested access.")
+                else:
+                    st.caption("No group memberships could be read for this "
+                               "user, so this shows direct access only. Either "
+                               "the user is in no groups, or the app's service "
+                               "principal can't read group membership (re-run "
+                               "the installer with make_sp_workspace_admin = "
+                               "yes to allow it).")
         if via_all:
             grantees.setdefault("account users", "group: account users")
 

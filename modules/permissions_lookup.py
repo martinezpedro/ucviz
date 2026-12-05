@@ -415,8 +415,11 @@ def tables_for_grantee(catalog: str, schema: str | None,
         return []
     if df.empty:
         return []
-    return [f"{catalog}.{sch}.{t}" for sch, t in
-            zip(df["table_schema"].astype(str), df["table_name"].astype(str))]
+    from modules.hidden import drop_hidden
+
+    return drop_hidden([f"{catalog}.{sch}.{t}" for sch, t in
+                        zip(df["table_schema"].astype(str),
+                            df["table_name"].astype(str))])
 
 
 # --------------------------------------------------------------------------- #
@@ -530,6 +533,12 @@ def scope_grants(catalog: str | None = None, schema: str | None = None,
                 })
 
     df = pd.DataFrame(rows, columns=_SCOPE_COLUMNS)
+    if not df.empty:
+        from modules.hidden import is_hidden
+
+        df = df[~df.apply(lambda r: is_hidden(".".join(
+            str(x) for x in (r["catalog"], r["schema"])
+            if x is not None and str(x) not in ("", "nan", "None"))), axis=1)]
     if not include_inherited and not df.empty:
         df = df[df["source"].isin([SOURCE_DIRECT, SOURCE_OWNER])]
     return df.reset_index(drop=True)

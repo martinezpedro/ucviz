@@ -20,6 +20,10 @@ from modules.pii_scan import STATUS_CLASSIFIED, STATUS_UNCLASSIFIED
 # Well-Architected Lakehouse pillars this app can speak to.
 PILLAR_GOVERNANCE = "Data Governance"
 PILLAR_SECURITY = "Security & Privacy"
+PILLAR_RELIABILITY = "Reliability"
+PILLAR_COST = "Cost Optimization"
+
+LARGE_TABLE_BYTES = 10 * 1024 ** 3  # 10 GB
 
 SEV_HIGH = "high"
 SEV_MEDIUM = "medium"
@@ -35,9 +39,82 @@ def _tag_mask(full_name: str, column: str) -> str:
             "SET TAGS ('classification'='PII');  -- then apply a column mask")
 
 
+def _gb(n) -> str:
+    return f"{float(n) / 1024 ** 3:,.1f} GB"
+
+
+def _signal_findings(full_name: str, sig: dict, days: int) -> list[dict]:
+    """Findings from the optional system-table signals (modules.health_signals)."""
+    rows = []
+    dq = sig.get("dq") or {}
+    if dq and str(dq.get("status") or "").lower() == "unhealthy":
+        parts = [n for n, k in (("freshness", "freshness"),
+                                ("completeness", "completeness"))
+                 if str(dq.get(k) or "").lower() == "unhealthy"]
+        rows.append({
+            "table": full_name, "severity": SEV_HIGH,
+            "pillar": PILLAR_RELIABILITY, "check": "Data quality unhealthy",
+            "issue": "Anomaly detection reports this table as unhealthy"
+                     + (f" ({' and '.join(parts)})" if parts else "")
+                     + ". Consumers may be reading stale or incomplete data.",
+            "recommendation": "Open the table in Catalog Explorer → Quality, "
+                              "check the upstream job/pipeline, then re-run it.",
+        })
+    cert = sig.get("certification")
+    used = sig.get("downstream") or sig.get("last_read")
+    if cert == "deprecated" and used:
+        who = (f"{sig['downstream']} table(s) in this lineage are built from it"
+               if sig.get("downstream") else
+               f"it was read on {sig['last_read']}")
+        rows.append({
+            "table": full_name, "severity": SEV_MEDIUM,
+            "pillar": PILLAR_GOVERNANCE, "check": "Deprecated but still used",
+            "issue": f"Marked deprecated, but {who}.",
+            "recommendation": "Move the consumers to the replacement table, "
+                              "then drop or archive this one.",
+        })
+    created = sig.get("created")
+    old_enough = True
+    if created is not None:
+        try:
+            c = pd.Timestamp(created)
+            old_enough = (pd.Timestamp.now(tz=c.tz) - c).days >= days
+        except Exception:
+            old_enough = True
+    if (sig.get("reads_known") and not sig.get("last_read")
+            and not sig.get("downstream") and old_enough):
+        size = sig.get("bytes")
+        large = size is not None and float(size) >= LARGE_TABLE_BYTES
+        rows.append({
+            "table": full_name, "severity": SEV_MEDIUM if large else SEV_LOW,
+            "pillar": PILLAR_COST if large else PILLAR_GOVERNANCE,
+            "check": "Large unused table" if large else "No recorded reads",
+            "issue": (f"No reads recorded in Unity Catalog lineage in the last "
+                      f"{days} days" + (f", and it holds {_gb(size)}" if large
+                                        else "")
+                      + ". Reads from outside Databricks aren't recorded."),
+            "recommendation": "Confirm with the owner whether it's still "
+                              "needed; if not, deprecate it (SET TAGS "
+                              "('system.certification_status'='deprecated')) "
+                              "and drop it later.",
+        })
+    if sig.get("rfa_destinations") == 0:
+        rows.append({
+            "table": full_name, "severity": SEV_LOW,
+            "pillar": PILLAR_GOVERNANCE,
+            "check": "No access-request destination",
+            "issue": "Access requests for this table go nowhere — users who "
+                     "find it can't ask for access.",
+            "recommendation": "Set a request destination (email, Slack or "
+                              "URL) in Catalog Explorer → table → Permissions "
+                              "→ Request access settings.",
+        })
+    return rows
+
+
 def build_health_findings(
     tables: list[str], tags_summary: dict, pii_findings: pd.DataFrame,
-    metadata: dict, perms: pd.DataFrame,
+    metadata: dict, perms: pd.DataFrame, signals: dict | None = None,
 ) -> pd.DataFrame:
     """Return per-table governance findings across ``tables``.
 
@@ -68,9 +145,13 @@ def build_health_findings(
                     "table": full_name, "severity": SEV_HIGH,
                     "pillar": PILLAR_GOVERNANCE,
                     "check": "Unclassified sensitive data",
-                    "issue": f"Column `{r['column']}` looks like "
-                             f"{r['category']} ({r.get('why') or 'name match'})"
-                             " but carries no classification tag or mask.",
+                    "issue": (f"Column `{r['column']}` is classified as "
+                              f"{r['category']} by {r.get('why')} but carries "
+                              "no classification tag or mask."
+                              if r.get("source") == "classification" else
+                              f"Column `{r['column']}` looks like "
+                              f"{r['category']} ({r.get('why') or 'name match'})"
+                              " but carries no classification tag or mask."),
                     "recommendation": r["recommendation"],
                 })
 
@@ -153,6 +234,13 @@ def build_health_findings(
                 "recommendation": f"GRANT SELECT ON TABLE {full_name} TO "
                                   "`<consumer_group>`;",
             })
+
+    if signals:
+        days = int(signals.get("days") or 90)
+        for full_name in tables:
+            sig = (signals.get("by_table") or {}).get(full_name)
+            if sig:
+                rows.extend(_signal_findings(full_name, sig, days))
 
     df = pd.DataFrame(rows, columns=_FINDING_COLUMNS)
     if not df.empty:

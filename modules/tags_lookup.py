@@ -94,8 +94,11 @@ def tables_with_tag(catalog: str, schema: str | None, tag_name: str,
     """)
     if df.empty:
         return []
-    return [f"{catalog}.{sch}.{t}" for sch, t in
-            zip(df["schema_name"].astype(str), df["table_name"].astype(str))]
+    from modules.hidden import drop_hidden
+
+    return drop_hidden([f"{catalog}.{sch}.{t}" for sch, t in
+                        zip(df["schema_name"].astype(str),
+                            df["table_name"].astype(str))])
 
 
 def fetch_table_tags(full_name: str) -> pd.DataFrame:
@@ -152,21 +155,6 @@ def fetch_column_masks(full_name: str) -> pd.DataFrame:
         SELECT *
         FROM system.information_schema.column_masks
         WHERE table_catalog = '{_lit(catalog)}' AND table_schema = '{schema}' AND table_name = '{table}'
-        """,
-    )
-
-
-def fetch_abac_policies(limit: int = 500) -> pd.DataFrame:
-    """Best-effort read of ABAC policy definitions (may not exist yet).
-
-    Bounded by ``limit`` — this view can be slow to scan on large metastores.
-    """
-    return _q(
-        "system",
-        f"""
-        SELECT *
-        FROM system.information_schema.abac_policy_definitions
-        LIMIT {int(limit)}
         """,
     )
 
@@ -262,6 +250,18 @@ def build_tags_summary(
                     if cc:
                         summary[full]["masked_columns"].append(str(r.get(cc)))
 
+    # ABAC: policies attached to the catalog/schema/table that mask columns or
+    # filter rows by governed tag. Not listed in column_masks / row_filters.
+    try:
+        from modules.policies import apply_policies, fetch_policies
+
+        policies, _ = fetch_policies(list(summary))
+        apply_policies(policies, summary)
+    except Exception as exc:  # noqa: BLE001 — shown in the Tags tab
+        msg = f"ABAC policies could not be read: {str(exc).splitlines()[0][:160]}"
+        for info in summary.values():
+            info["abac_error"] = msg
+
     return summary
 
 
@@ -282,4 +282,6 @@ def tags_stats(summary: dict) -> dict:
         "distinct_tags": len(tag_values),
         "rls_tables": rls_tables,
         "masked_columns": masked_cols,
+        "abac_masked_columns": sum(len(i.get("abac_masked") or {})
+                                   for i in summary.values()),
     }

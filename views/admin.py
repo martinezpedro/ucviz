@@ -53,7 +53,8 @@ def all_catalogs() -> list[str]:
     try:
         df = run_query(
             "SELECT catalog_name FROM system.information_schema.catalogs "
-            "WHERE catalog_name <> 'system' ORDER BY catalog_name"
+            "WHERE catalog_name <> 'system' AND left(catalog_name, 2) <> '__' "
+            "ORDER BY catalog_name"
         )
         return df["catalog_name"].astype(str).tolist() if not df.empty else []
     except Exception as exc:  # noqa: BLE001
@@ -149,10 +150,16 @@ def main():
             int(cfg.get("max_graph_tables", 50)),
             help="A whole-schema pick larger than this must be narrowed "
                  "(layer / tag / name / group) or drilled to one table.")
+        lineage_days = st.slider(
+            "Lineage lookback (days)", 30, 395,
+            int(cfg.get("lineage_days", 90)),
+            help="How far back lineage, table reads and column lineage look. "
+                 "Unity Catalog keeps lineage for 395 days by default.")
         if st.button("Save catalog settings", type="primary"):
             cfg["catalogs"] = chosen
             cfg["max_hops"] = max_hops
             cfg["max_graph_tables"] = max_graph_tables
+            cfg["lineage_days"] = lineage_days
             persist(cfg)
 
         ui.section("Access Check", "shield")

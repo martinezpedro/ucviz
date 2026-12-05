@@ -27,7 +27,9 @@ SQL warehouse and the lineage-tracking REST API — it never writes data.
 - **User authorization with the `sql` scope** must stay enabled on the app. With the default
   (`query_identity: app`) data queries ignore the viewer's token, but the **Admin-page group
   check** runs `is_member()` / `is_account_group_member()` as the viewer. (With
-  `query_identity: viewer` the token also runs every query.)
+  `query_identity: viewer` the token also runs every query.) The **`genie`** scope lets
+  UCViz show the names of Genie spaces the signed-in user can see when the app's service
+  principal can't (lineage records Genie spaces by ID only).
 - **Python dependencies** (`requirements.txt`), installed at build time:
   `databricks-sdk>=0.29`, `databricks-sql-connector>=3.1`, `streamlit>=1.37`
   (needed for `st.fragment` / `st.rerun(scope=…)`), `streamlit-extras>=0.4`,
@@ -117,7 +119,7 @@ GRANT READ METADATA ON METASTORE TO `<app-sp-application-id>`;
 - `high_sensitivity_values` — tag values rendered as high-severity (red).
 - `admin_groups` — groups allowed into the Admin page.
 
-`catalogs`, `max_hops`, `max_graph_tables`, `layer_rules`, `tag_roles` and
+`catalogs`, `max_hops`, `max_graph_tables`, `lineage_days`, `layer_rules`, `tag_roles` and
 `high_sensitivity_values` are saved from the Admin page to the settings file and override
 the defaults here. `admin_groups` and `query_identity` are deploy-time (installer).
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 import networkx as nx
 
 from modules.db import run_query
+from modules.hidden import collapse_hidden, is_hidden, visible_sql
 
 LAYER_EXTERNAL = "EXTERNAL"
 LAYER_BRONZE = "BRONZE"
@@ -65,7 +66,8 @@ def list_catalogs(allowed: list[str] | None = None) -> list[str]:
     """
     df = run_query(
         "SELECT catalog_name FROM system.information_schema.catalogs "
-        "WHERE catalog_name <> 'system' ORDER BY catalog_name"
+        "WHERE catalog_name <> 'system' AND " + visible_sql("catalog_name")
+        + " ORDER BY catalog_name"
     )
     cats = df["catalog_name"].astype(str).tolist() if not df.empty else []
     if allowed:
@@ -86,7 +88,8 @@ def list_schemas(catalog: str) -> list[str]:
     df = run_query(
         "SELECT schema_name FROM system.information_schema.schemata "
         "WHERE catalog_name = :c AND schema_name <> 'information_schema' "
-        "ORDER BY schema_name", {"c": catalog})
+        "AND " + visible_sql("schema_name") + " ORDER BY schema_name",
+        {"c": catalog})
     return df["schema_name"].astype(str).tolist() if not df.empty else []
 
 
@@ -101,7 +104,8 @@ def list_schemas_with_tables(catalog: str) -> list[str]:
     df = run_query(
         "SELECT DISTINCT table_schema FROM system.information_schema.tables "
         "WHERE table_catalog = :c AND table_schema <> 'information_schema' "
-        "ORDER BY table_schema", {"c": catalog})
+        "AND " + visible_sql("table_schema", "table_name")
+        + " ORDER BY table_schema", {"c": catalog})
     return df["table_schema"].astype(str).tolist() if not df.empty else []
 
 
@@ -112,7 +116,9 @@ def list_tables_in_catalog(catalog: str, limit: int = 5000) -> list[str]:
     df = run_query(
         "SELECT table_schema, table_name FROM system.information_schema.tables "
         "WHERE table_catalog = :c AND table_schema <> 'information_schema' "
-        f"ORDER BY table_schema, table_name LIMIT {int(limit)}", {"c": catalog})
+        "AND " + visible_sql("table_schema", "table_name")
+        + f" ORDER BY table_schema, table_name LIMIT {int(limit)}",
+        {"c": catalog})
     if df.empty:
         return []
     return [f"{catalog}.{s}.{t}" for s, t in
@@ -142,7 +148,8 @@ def search_tables(term: str, catalogs: list[str] | None = None,
         "FROM system.information_schema.tables "
         "WHERE table_schema <> 'information_schema' "
         "AND table_catalog <> 'system' "
-        "AND lower(table_name) LIKE :term" + cat_clause +
+        "AND " + visible_sql("table_catalog", "table_schema", "table_name") +
+        " AND lower(table_name) LIKE :term" + cat_clause +
         f" ORDER BY table_catalog, table_schema, table_name LIMIT {int(limit)}",
         params,
     )
@@ -159,14 +166,23 @@ def list_tables_in_schema(catalog: str, schema: str) -> list[str]:
         return []
     df = run_query(
         "SELECT table_name FROM system.information_schema.tables "
-        "WHERE table_catalog = :c AND table_schema = :s ORDER BY table_name",
+        "WHERE table_catalog = :c AND table_schema = :s AND "
+        + visible_sql("table_name") + " ORDER BY table_name",
         {"c": catalog, "s": schema})
     if df.empty:
         return []
     return [f"{catalog}.{schema}.{t}" for t in df["table_name"].astype(str)]
 
 
-def _fetch_upstream(frontier: set[str]):
+# A lineage row is a *write* by its entity only when the target is a real table
+# and the access was direct. Rows whose target is a VIEW come from querying the
+# view (view expansion): a Genie space, app or dashboard reading through it,
+# not writing it.
+_WRITE_COND = ("coalesce(direct_access, true) AND coalesce(target_type, 'TABLE') "
+               "NOT IN ('VIEW', 'METRIC_VIEW')")
+
+
+def _fetch_upstream(frontier: set[str], days: int = 90):
     """Return distinct source->target edges whose target is in ``frontier``.
 
     One query per BFS hop against ``system.access.table_lineage``. This is read
@@ -181,7 +197,15 @@ def _fetch_upstream(frontier: set[str]):
             MAX(source_path)  AS source_path,
             MAX(source_type)  AS source_type,
             target_table_full_name,
-            MAX(entity_type)  AS entity_type,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_type END)  AS entity_type,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_id END)    AS entity_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.job_info.job_id END)                  AS job_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.dlt_pipeline_info.dlt_pipeline_id END) AS pipeline_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.notebook_id END)                     AS notebook_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.dashboard_id END)                    AS dashboard_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.sql_query_id END)                    AS query_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.genie_space_id END)                  AS genie_space_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.app_id END)                          AS app_id,
             MAX(created_by)   AS created_by,
             MAX(event_date)   AS last_seen
         FROM system.access.table_lineage
@@ -189,13 +213,13 @@ def _fetch_upstream(frontier: set[str]):
           AND (source_table_full_name IS NOT NULL OR source_path IS NOT NULL)
           AND (source_table_full_name IS NULL
                OR source_table_full_name <> target_table_full_name)
-          AND event_date >= current_date() - INTERVAL 90 DAYS
+          AND event_date >= current_date() - INTERVAL {int(days)} DAYS
         GROUP BY source_table_full_name, target_table_full_name
     """
     return run_query(query)
 
 
-def _fetch_downstream(frontier: set[str]):
+def _fetch_downstream(frontier: set[str], days: int = 90):
     """Return distinct source->target edges whose *source* is in ``frontier``.
 
     The consumer-side mirror of ``_fetch_upstream``: given a table, find every
@@ -208,7 +232,15 @@ def _fetch_downstream(frontier: set[str]):
             source_table_full_name,
             target_table_full_name,
             MAX(target_path)  AS target_path,
-            MAX(entity_type)  AS entity_type,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_type END)  AS entity_type,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_id END)    AS entity_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.job_info.job_id END)                  AS job_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.dlt_pipeline_info.dlt_pipeline_id END) AS pipeline_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.notebook_id END)                     AS notebook_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.dashboard_id END)                    AS dashboard_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.sql_query_id END)                    AS query_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.genie_space_id END)                  AS genie_space_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.app_id END)                          AS app_id,
             MAX(created_by)   AS created_by,
             MAX(event_date)   AS last_seen
         FROM system.access.table_lineage
@@ -216,7 +248,7 @@ def _fetch_downstream(frontier: set[str]):
           AND (target_table_full_name IS NOT NULL OR target_path IS NOT NULL)
           AND (target_table_full_name IS NULL
                OR source_table_full_name <> target_table_full_name)
-          AND event_date >= current_date() - INTERVAL 90 DAYS
+          AND event_date >= current_date() - INTERVAL {int(days)} DAYS
         GROUP BY source_table_full_name, target_table_full_name
     """
     return run_query(query)
@@ -329,8 +361,23 @@ def _add_rest_items(graph, node, items, upstream: bool, visited,
             external_nodes[other] = it.get("system")
 
 
+def _edge_via(r) -> dict | None:
+    """What wrote a lineage edge: job / pipeline / notebook / dashboard / query."""
+    for kind, col in (("Pipeline", "pipeline_id"), ("Job", "job_id"),
+                      ("Notebook", "notebook_id"), ("Dashboard", "dashboard_id"),
+                      ("Genie space", "genie_space_id"), ("SQL query", "query_id"),
+                      ("App", "app_id")):
+        v = r.get(col)
+        if v is not None and str(v) not in ("", "nan", "None"):
+            return {"kind": kind, "id": str(v)}
+    et, eid = r.get("entity_type"), r.get("entity_id")
+    if et and eid and str(eid) not in ("nan", "None"):
+        return {"kind": str(et).replace("_", " ").title(), "id": str(eid)}
+    return None
+
+
 def _walk(graph, seeds, max_hops, visited, external_nodes, path_nodes,
-          budget: RestBudget, warnings, upstream: bool):
+          budget: RestBudget, warnings, upstream: bool, days: int = 90):
     """BFS in one direction; mutates ``graph`` and the tracking sets.
 
     ``upstream=True`` walks target -> source (origins); False walks
@@ -350,9 +397,10 @@ def _walk(graph, seeds, max_hops, visited, external_nodes, path_nodes,
         next_frontier: set[str] = set()
         visited |= frontier
 
-        edges = _fetch_edges(fetch_sql, frontier, warnings)
+        edges = _fetch_edges(lambda f: fetch_sql(f, days), frontier, warnings)
         if edges is not None and not edges.empty:
             for _, r in edges.iterrows():
+                via = _edge_via(r)
                 source = r["source_table_full_name"]
                 target = r["target_table_full_name"]
                 if upstream:
@@ -363,9 +411,9 @@ def _walk(graph, seeds, max_hops, visited, external_nodes, path_nodes,
                         if not source:
                             continue
                         path_nodes.add(source)
-                        graph.add_edge(source, target)
+                        graph.add_edge(source, target, via=via)
                         continue
-                    graph.add_edge(source, target)
+                    graph.add_edge(source, target, via=via)
                     if source not in visited:
                         next_frontier.add(source)
                 else:
@@ -376,9 +424,9 @@ def _walk(graph, seeds, max_hops, visited, external_nodes, path_nodes,
                         if not target:
                             continue
                         path_nodes.add(target)
-                        graph.add_edge(source, target)
+                        graph.add_edge(source, target, via=via)
                         continue
-                    graph.add_edge(source, target)
+                    graph.add_edge(source, target, via=via)
                     if target not in visited:
                         next_frontier.add(target)
 
@@ -437,7 +485,7 @@ def _annotate_nodes(graph, external_nodes, path_nodes, layer_rules) -> None:
 
 def build_lineage_graph(
     target_tables, max_hops: int = 6, layer_rules: list[dict] | None = None,
-    direction: str = "both",
+    direction: str = "both", days: int = 90,
 ) -> nx.DiGraph:
     """Walk lineage from one or more targets and build a data-flow DiGraph.
 
@@ -480,12 +528,13 @@ def build_lineage_graph(
 
     if direction in ("upstream", "both"):
         _walk(graph, targets, max_hops, visited, external_nodes, path_nodes,
-              budget, warnings, upstream=True)
+              budget, warnings, upstream=True, days=days)
     if direction in ("downstream", "both"):
         # Fresh visited set so downstream can revisit the seeds as roots.
         _walk(graph, targets, max_hops, set(), external_nodes, path_nodes,
-              budget, warnings, upstream=False)
+              budget, warnings, upstream=False, days=days)
 
+    collapse_hidden(graph)
     _annotate_nodes(graph, external_nodes, path_nodes, layer_rules)
     graph.graph["warnings"] = warnings
     return graph
@@ -503,6 +552,7 @@ def lineage_chain(graph: nx.DiGraph) -> list[dict]:
                 "target_layer": graph.nodes[target].get("layer", LAYER_UNKNOWN),
                 "created_by": data.get("created_by"),
                 "last_seen": data.get("last_seen"),
+                "via": data.get("via"),
             }
         )
     chain.sort(key=lambda h: LAYER_LEVEL.get(h["source_layer"], 2))
@@ -539,20 +589,20 @@ def lineage_stats(graph: nx.DiGraph, target_tables) -> dict:
 # --------------------------------------------------------------------------- #
 # Progressive (on-demand) expansion for the UC-style graph
 # --------------------------------------------------------------------------- #
-def _fetch_neighbors_sql(table: str):
+def _fetch_neighbors_sql(table: str, days: int = 90):
     """Both directions of one table from ``system.access.table_lineage``."""
     return run_query(
-        """
+        f"""
         SELECT source_table_full_name, MAX(source_path) AS source_path,
                target_table_full_name, MAX(target_path) AS target_path
         FROM system.access.table_lineage
         WHERE (target_table_full_name = :t OR source_table_full_name = :t)
-          AND event_date >= current_date() - INTERVAL 90 DAYS
+          AND event_date >= current_date() - INTERVAL {int(days)} DAYS
         GROUP BY source_table_full_name, target_table_full_name
         """, {"t": table})
 
 
-def direct_neighbors(table: str, realtime: bool = False) -> dict:
+def direct_neighbors(table: str, realtime: bool = False, days: int = 90) -> dict:
     """Immediate upstream + downstream neighbors of one table.
 
     Powers click-to-expand. Reads the system table (one SQL query) plus
@@ -572,7 +622,7 @@ def direct_neighbors(table: str, realtime: bool = False) -> dict:
             bucket.setdefault(item["name"], item)
 
     try:
-        df = _fetch_neighbors_sql(table)
+        df = _fetch_neighbors_sql(table, days)
         for _, r in df.iterrows():
             src, tgt = r["source_table_full_name"], r["target_table_full_name"]
             if tgt == table:
@@ -652,7 +702,9 @@ def build_visible_graph(
                 warnings.append(msg)
         ups = nb.get("upstream", []) or []
         dns = nb.get("downstream", []) or []
-        is_expanded = node in expanded
+        # Hidden (Databricks-internal) nodes can't be clicked once collapsed,
+        # so expand through them automatically.
+        is_expanded = node in expanded or is_hidden(node)
         if is_expanded:
             for u in ups:
                 name = u.get("name")
@@ -676,8 +728,96 @@ def build_visible_graph(
         # Expanded and leaf/external nodes carry no marker.
         graph.nodes[node]["expand"] = "+" if ((ups or dns) and not is_expanded) else ""
 
+    collapse_hidden(graph)
     _annotate_nodes(graph, external_nodes, path_nodes, layer_rules)
     for node in graph.nodes:
         graph.nodes[node].setdefault("expand", "")
     graph.graph["warnings"] = warnings
     return graph
+
+
+def column_lineage(table: str, days: int = 90):
+    """Upstream column lineage of one table: which source columns feed which.
+
+    Returns a DataFrame (source_table, source_column, target_column, last_seen).
+    """
+    return run_query(
+        f"""
+        SELECT source_table_full_name AS source_table,
+               source_column_name AS source_column,
+               target_column_name AS target_column,
+               MAX(event_date) AS last_seen
+        FROM system.access.column_lineage
+        WHERE target_table_full_name = :t
+          AND source_column_name IS NOT NULL
+          AND event_date >= current_date() - INTERVAL {int(days)} DAYS
+        GROUP BY 1, 2, 3
+        ORDER BY target_column, source_table, source_column
+        """, {"t": table})
+
+
+def table_writers(table: str, days: int = 90) -> list[dict]:
+    """What writes ``table`` (jobs, pipelines, notebooks, ...), most recent first.
+
+    Includes writes with no source table (e.g. a job inserting literal or API
+    data), which never appear as lineage edges.
+    """
+    df = run_query(
+        f"""
+        SELECT entity_type, entity_id,
+               entity_metadata.job_info.job_id                  AS job_id,
+               entity_metadata.dlt_pipeline_info.dlt_pipeline_id AS pipeline_id,
+               entity_metadata.notebook_id                     AS notebook_id,
+               entity_metadata.dashboard_id                    AS dashboard_id,
+               entity_metadata.sql_query_id                    AS query_id,
+               entity_metadata.genie_space_id                  AS genie_space_id,
+               entity_metadata.app_id                          AS app_id,
+               MAX(event_date) AS last_write
+        FROM system.access.table_lineage
+        WHERE target_table_full_name = :t
+          AND {_WRITE_COND}
+          AND event_date >= current_date() - INTERVAL {int(days)} DAYS
+        GROUP BY ALL
+        ORDER BY last_write DESC
+        LIMIT 20
+        """, {"t": table})
+    out, seen = [], set()
+    for r in df.to_dict("records"):
+        via = _edge_via(r)
+        if via and (via["kind"], via["id"]) not in seen:
+            seen.add((via["kind"], via["id"]))
+            out.append({**via, "last_write": r.get("last_write")})
+    return out
+
+
+def table_readers(table: str, days: int = 90) -> list[dict]:
+    """What reads ``table``: Genie spaces, dashboards, apps, jobs, notebooks...
+
+    Every lineage row with the table as its *source* — including reads through
+    a view and queries that write nothing (``target`` NULL). Most recent first.
+    """
+    df = run_query(
+        f"""
+        SELECT entity_type, entity_id,
+               entity_metadata.job_info.job_id                  AS job_id,
+               entity_metadata.dlt_pipeline_info.dlt_pipeline_id AS pipeline_id,
+               entity_metadata.notebook_id                     AS notebook_id,
+               entity_metadata.dashboard_id                    AS dashboard_id,
+               entity_metadata.sql_query_id                    AS query_id,
+               entity_metadata.genie_space_id                  AS genie_space_id,
+               entity_metadata.app_id                          AS app_id,
+               MAX(event_date) AS last_read
+        FROM system.access.table_lineage
+        WHERE source_table_full_name = :t
+          AND event_date >= current_date() - INTERVAL {int(days)} DAYS
+        GROUP BY ALL
+        ORDER BY last_read DESC
+        LIMIT 50
+        """, {"t": table})
+    out, seen = [], set()
+    for r in df.to_dict("records"):
+        via = _edge_via(r)
+        if via and (via["kind"], via["id"]) not in seen:
+            seen.add((via["kind"], via["id"]))
+            out.append({**via, "last_read": r.get("last_read")})
+    return out

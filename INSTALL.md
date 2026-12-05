@@ -191,7 +191,7 @@ databricks apps create --no-compute -p ucviz --json '{
       "sql_warehouse": { "id": "<warehouse-id>", "permission": "CAN_USE" }
     }
   ],
-  "user_api_scopes": ["sql"]
+  "user_api_scopes": ["sql", "genie"]
 }'
 ```
 
@@ -229,6 +229,10 @@ GRANT USE SCHEMA  ON SCHEMA  system.access TO `<app-sp>`;
 GRANT SELECT ON TABLE system.access.table_lineage  TO `<app-sp>`;
 GRANT SELECT ON TABLE system.access.column_lineage TO `<app-sp>`;
 GRANT USE SCHEMA  ON SCHEMA  system.information_schema TO `<app-sp>`;
+-- names of the jobs and pipelines shown as table writers/readers
+GRANT USE SCHEMA  ON SCHEMA  system.lakeflow TO `<app-sp>`;
+GRANT SELECT ON TABLE system.lakeflow.jobs      TO `<app-sp>`;
+GRANT SELECT ON TABLE system.lakeflow.pipelines TO `<app-sp>`;
 ```
 
 ### 5.2 Metadata for every catalog — metastore admin
@@ -375,6 +379,7 @@ Logs: `databricks apps logs ucviz -p ucviz` (add `--tail-lines 200` for more).
 | `query_identity` | `app` | `app` = the service principal runs all queries. `viewer` = queries run as the signed-in user (each user then needs their own grants). |
 | `max_hops` | `5` | Default lineage depth (1–10 in the sidebar). |
 | `max_graph_tables` | `50` | Above this, a whole schema/catalog pick must be narrowed first. |
+| `lineage_days` | `90` | Lookback for lineage, read checks and column lineage (30–395). |
 | `layer_rules` | bronze/silver/gold/… | Name substring → layer, first match wins. |
 | `tag_roles` | domain / sensitivity / abac keys | Which tag keys color as which role. |
 | `high_sensitivity_values` | `pii, high, restricted, …` | Tag values shown in red. |
@@ -382,7 +387,7 @@ Logs: `databricks apps logs ucviz -p ucviz` (add `--tail-lines 200` for more).
 
 ### Admin settings file
 
-The Admin page saves `catalogs`, `max_hops`, `max_graph_tables`,
+The Admin page saves `catalogs`, `max_hops`, `max_graph_tables`, `lineage_days`,
 `layer_rules`, `tag_roles` and `high_sensitivity_values` to the file in
 `settings_path`, as the app's service principal. Values there override
 `config/app_config.yaml`. The file lives outside the deployed source, so it

@@ -112,6 +112,13 @@ def _request(method: str, path: str, query: dict | None = None,
         raise LineageAPIError(0, str(exc)[:200]) from exc
 
 
+def is_internal_table(full_name: str) -> bool:
+    """Databricks-internal objects (``__``-prefixed), never shown in UCViz."""
+    from modules.hidden import is_hidden
+
+    return is_hidden(full_name)
+
+
 def _parse_lineage_item(item: dict) -> dict | None:
     """Normalize a table-lineage entry into ``{name, kind, system}``.
 
@@ -138,12 +145,22 @@ def _external_lineage(table_full_name: str, direction: str) -> list[dict]:
     """Registered external-system neighbors (e.g. SAP, Salesforce) for a table.
 
     ``direction`` is ``UPSTREAM`` (origins) or ``DOWNSTREAM`` (external sinks).
+    Internal tables (``__materialization_…`` backing tables of materialized
+    views, and other ``__``-prefixed names) can't carry external lineage, so
+    they are skipped; the API's "not eligible" answer means "none", not error.
     """
-    resp = _request(
-        "GET", EXTERNAL_LINEAGE_PATH,
-        query={"lineage_direction": direction,
-               "object_info.table.name": table_full_name},
-    )
+    if is_internal_table(table_full_name):
+        return []
+    try:
+        resp = _request(
+            "GET", EXTERNAL_LINEAGE_PATH,
+            query={"lineage_direction": direction,
+                   "object_info.table.name": table_full_name},
+        )
+    except LineageAPIError as exc:
+        if exc.status == 400 and "not eligible" in str(exc).lower():
+            return []
+        raise
     out: list[dict] = []
     for rel in resp.get("external_lineage_relationships", []) or []:
         info = rel.get("external_metadata_info") or {}

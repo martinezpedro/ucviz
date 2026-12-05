@@ -1,4 +1,8 @@
-"""Heuristic sensitive-data (PII) scan over lineage-chain columns.
+"""Sensitive-column scan: Databricks Data Classification, else column names.
+
+Columns classified by Data Classification (``modules.classification``) use its
+class and confidence; every other column falls back to the name heuristic
+below.
 
 Reads each table's columns from ``information_schema.columns`` (one query per
 schema) and flags column *names* that match well-known sensitive categories —
@@ -143,6 +147,9 @@ def scan_columns(tables: list[str], tags_summary: dict) -> pd.DataFrame:
         if catalog:
             by_schema[(catalog, schema)].append(full_name)
 
+    from modules.classification import fetch_classification
+
+    native, native_error = fetch_classification(tables)
     rows: list[dict] = []
     for (catalog, schema), schema_tables in by_schema.items():
         cols = _fetch_schema_columns(catalog, schema)
@@ -154,10 +161,18 @@ def scan_columns(tables: list[str], tags_summary: dict) -> pd.DataFrame:
             if not full:
                 continue
             column = str(c.get("column_name"))
-            hit = detect(column)
-            if not hit:
-                continue
-            category, why, severity = hit
+            dc = (native.get(full) or {}).get(column)
+            if dc:
+                category = dc["category"]
+                why = f"Data Classification ({dc['confidence'] or 'detected'})"
+                severity = "high" if dc["confidence"] == "HIGH" else "medium"
+                source = "classification"
+            else:
+                hit = detect(column)
+                if not hit:
+                    continue
+                category, why, severity = hit
+                source = "name"
             status = _status(full, column, tags_summary)
             rows.append({
                 "table": full,
@@ -168,9 +183,12 @@ def scan_columns(tables: list[str], tags_summary: dict) -> pd.DataFrame:
                 "severity": severity,
                 "status": status,
                 "recommendation": _recommendation(full, column, status),
+                "source": source,
             })
 
     df = pd.DataFrame(rows)
+    # How sensitive columns were found, for the Table Health note.
+    df.attrs["classification_error"] = native_error
     if not df.empty:
         # Surface unclassified + high severity first.
         order_status = {STATUS_UNCLASSIFIED: 0, STATUS_CLASSIFIED: 1,

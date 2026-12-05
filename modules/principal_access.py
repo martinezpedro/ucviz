@@ -171,6 +171,13 @@ def principal_access(grantees: dict[str, str],
             r["table_name"], r["table_owner"], "OWN", SOURCE_OWNER, True)
 
     frame = pd.DataFrame(rows, columns=ACCESS_COLUMNS).drop_duplicates()
+    if not frame.empty:
+        from modules.hidden import is_hidden
+
+        keep = ~frame.apply(lambda r: is_hidden(".".join(
+            str(x) for x in (r["catalog"], r["schema"], r["table"])
+            if x is not None and str(x) not in ("", "nan", "None"))), axis=1)
+        frame = frame[keep]
     return frame.reset_index(drop=True), truncated
 
 

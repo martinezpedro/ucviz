@@ -200,6 +200,38 @@ def viewer_in_any_group(groups: list[str]) -> bool | None:
         return None
 
 
+def viewer_member_groups(groups: list[str]) -> list[str] | None:
+    """Which of ``groups`` the *signed-in user* belongs to, nested included.
+
+    ``is_account_group_member`` resolves membership through nested groups, but
+    only for the caller, so this runs with the viewer's forwarded token.
+    Returns None without a forwarded token (or on failure).
+    """
+    token = user_access_token()
+    names = [g for g in dict.fromkeys(groups) if g]
+    if not token or not names:
+        return None
+    found: list[str] = []
+    try:
+        conn = _connect(token)
+        try:
+            for start in range(0, len(names), 200):
+                chunk = names[start:start + 200]
+                params = {f"g{i}": g for i, g in enumerate(chunk)}
+                cols = ", ".join(
+                    f"(is_member(:g{i}) OR is_account_group_member(:g{i})) "
+                    f"AS m{i}" for i in range(len(chunk)))
+                with conn.cursor() as cur:
+                    cur.execute(f"SELECT {cols}", params)
+                    row = cur.fetchone()
+                found += [g for i, g in enumerate(chunk) if row and row[i]]
+        finally:
+            conn.close()
+    except Exception:
+        return None
+    return found
+
+
 def _forwarded_email() -> str | None:
     """The signed-in viewer's email from the Apps proxy headers, if any."""
     h = _headers()
@@ -255,6 +287,7 @@ _DEFAULT_CONFIG = {
     "query_identity": "app",
     "max_hops": 5,
     "max_graph_tables": 50,
+    "lineage_days": 90,
     "layer_rules": [],
     "tag_roles": {"domain": [], "sensitivity": [], "abac": []},
     "high_sensitivity_values": [],
@@ -263,8 +296,8 @@ _DEFAULT_CONFIG = {
 }
 
 # Keys the Admin page may change at runtime (stored in the settings file).
-RUNTIME_KEYS = ("catalogs", "max_hops", "max_graph_tables", "layer_rules",
-                "tag_roles", "high_sensitivity_values")
+RUNTIME_KEYS = ("catalogs", "max_hops", "max_graph_tables", "lineage_days",
+                "layer_rules", "tag_roles", "high_sensitivity_values")
 
 _SETTINGS_TTL = 30  # seconds; a save invalidates immediately
 _settings_cache: dict = {"at": 0.0, "path": None, "data": None, "error": None}

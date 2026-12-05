@@ -17,11 +17,15 @@ from modules import ui
 from modules.access_scope import visible_catalogs, visible_schemas
 from modules.db import load_config, viewer_email
 from modules.icons import icon
+from modules.health_signals import collect as collect_health_signals
 from modules.lineage_traversal import (
     build_lineage_graph,
     build_visible_graph,
     classify_layer,
+    column_lineage,
     direct_neighbors,
+    table_readers,
+    table_writers,
     lineage_chain,
     lineage_stats,
     list_catalogs,
@@ -153,10 +157,67 @@ def _scope_grants(viewer: str, catalog: str | None, schema: str | None,
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _neighbors(viewer: str, node: str, realtime: bool) -> dict:
+def _neighbors(viewer: str, node: str, realtime: bool, days: int) -> dict:
     # One-hop upstream/downstream for a node, cached — powers click-to-expand.
     # Only the root uses the (account-wide rate-limited) real-time API.
-    return direct_neighbors(node, realtime=realtime)
+    return direct_neighbors(node, realtime=realtime, days=days)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _column_lineage(viewer: str, table: str, days: int):
+    return column_lineage(table, days)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _writers(viewer: str, table: str, days: int):
+    return table_writers(table, days)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _readers(viewer: str, table: str, days: int):
+    return table_readers(table, days)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _entity_names(viewer: str, keys: tuple, _token: str | None) -> dict:
+    # Keyed on the viewer: Genie/dashboard names the app can't see are looked
+    # up with this viewer's own token (_token isn't hashed).
+    from modules.entities import resolve_names
+
+    return resolve_names([{"kind": k, "id": i} for k, i in keys], _token)
+
+
+def _named(items) -> dict:
+    """Names for the jobs / Genie spaces / ... in ``items`` (cached)."""
+    keys = tuple(sorted({(i["kind"], str(i["id"])) for i in items or []
+                         if i and i.get("kind") and i.get("id")}))
+    if not keys:
+        return {}
+    try:
+        from modules.db import user_access_token
+
+        return _entity_names(viewer_email(), keys, user_access_token())
+    except Exception:  # noqa: BLE001 — fall back to IDs
+        return {}
+
+
+def _entity_label(item: dict, names: dict) -> str:
+    name = names.get((item["kind"], str(item["id"])))
+    if name:
+        return f'{ui.esc(item["kind"])} <b>{ui.esc(name)}</b>'
+    return f'{ui.esc(item["kind"])} {ui.esc(str(item["id"])[:12])}'
+
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _signals(viewer: str, tables: tuple[str, ...], days: int, roles_key: str,
+             downstream: tuple, _tags_summary: dict) -> dict:
+    # _tags_summary is unhashed; tables + roles_key determine it.
+    succ = dict(downstream)
+    sig = collect_health_signals(list(tables), _tags_summary, None, days)
+    for t, info in sig["by_table"].items():
+        info["downstream"] = succ.get(t, 0)
+    return sig
 
 
 # Loaders that back the large-schema narrowing gate (one query each, cached).
@@ -188,11 +249,11 @@ def _tables_for_grantee(viewer: str, catalog: str, schema: str | None,
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _lineage(viewer: str, targets: tuple[str, ...], max_hops: int,
-             layer_rules_key: str, direction: str):
+             layer_rules_key: str, direction: str, days: int = 90):
     cfg = load_config()
     tgt_list = list(targets)
     graph = build_lineage_graph(tgt_list, max_hops, cfg.get("layer_rules"),
-                                direction=direction)
+                                direction=direction, days=days)
     return graph, lineage_chain(graph), lineage_stats(graph, tgt_list)
 
 
@@ -229,7 +290,8 @@ def _pii(viewer: str, tables: tuple[str, ...], roles_key: str,
     # _tags_summary is prefixed with '_' so Streamlit does not try to hash it;
     # the cache key is viewer + tables + roles_key (which fully determine it).
     findings = scan_columns(list(tables), _tags_summary)
-    return findings, pii_stats(findings)
+    return (findings, pii_stats(findings),
+            findings.attrs.get("classification_error"))
 
 
 # --------------------------------------------------------------------------- #
@@ -355,6 +417,7 @@ def render_scope_grants(viewer, catalog, schema):
 
 
 def render_chain(chain, tags_summary):
+    names = _named([h.get("via") for h in chain or []])
     if not chain:
         st.markdown('<div class="uc-chain uc-muted">No upstream hops found.'
                     "</div>", unsafe_allow_html=True)
@@ -367,6 +430,17 @@ def render_chain(chain, tags_summary):
             badges += ui.pill("RLS", "#ab4057")
         if tinfo.get("cls"):
             badges += ui.pill(f"CLS x{tinfo['cls']}", "#ffab00", dark_text=True)
+        if tinfo.get("abac_masked"):
+            badges += ui.pill(f"ABAC x{len(tinfo['abac_masked'])}", "#ffab00",
+                              dark_text=True)
+        via = hop.get("via")
+        via_html = ""
+        if via:
+            url = _entity_url(via)
+            label = _entity_label(via, names)
+            via_html = (f'<br><span class="uc-muted">written by </span>'
+                        + (f'<a href="{ui.esc(url)}" target="_blank">{label}</a>'
+                           if url else f'<span class="uc-code">{label}</span>'))
         blocks.append(
             f'<div class="uc-chain">'
             f'{ui.layer_pill(hop["source_layer"])} '
@@ -374,9 +448,93 @@ def render_chain(chain, tags_summary):
             f'<span class="uc-muted">to </span>'
             f'{ui.layer_pill(hop["target_layer"])} '
             f'<span class="uc-code">{ui.esc(hop["target"])}</span> {badges}'
-            f"</div>"
+            f"{via_html}</div>"
         )
     st.markdown("".join(blocks), unsafe_allow_html=True)
+
+
+_ENTITY_PATHS = {
+    "Pipeline": "/pipelines/{id}", "Job": "/jobs/{id}",
+    "Notebook": "/#notebook/{id}", "Dashboard": "/dashboardsv3/{id}",
+    "Genie space": "/genie/rooms/{id}", "SQL query": "/sql/editor/{id}",
+    "App": None,
+}
+
+
+def _entity_url(via: dict) -> str | None:
+    """Workspace link for the job / pipeline / notebook that wrote an edge."""
+    path = _ENTITY_PATHS.get(via.get("kind"))
+    if not path:
+        return None
+    try:
+        from modules.db import _cfg
+
+        return _cfg.host.rstrip("/") + path.format(id=via["id"])
+    except Exception:
+        return None
+
+
+def _entity_links(items, date_key, limit=6) -> str:
+    links = []
+    names = _named(items[:limit])
+    for w in items[:limit]:
+        url = _entity_url(w)
+        label = _entity_label(w, names)
+        when = f' <span class="uc-muted">({ui.esc(w.get(date_key))})</span>'
+        links.append((f'<a href="{ui.esc(url)}" target="_blank">{label}</a>'
+                      if url else f'<span class="uc-code">{label}</span>') + when)
+    more = (f' <span class="uc-muted">and {len(items) - limit} more</span>'
+            if len(items) > limit else "")
+    return ", ".join(links) + more
+
+
+def render_writers(viewer, table, days):
+    """Who writes this table, and who reads it (Genie, dashboards, apps...)."""
+    short = ui.esc(table.split(".")[-1])
+    try:
+        writers = _writers(viewer, table, days)
+    except Exception:  # noqa: BLE001 — optional detail
+        writers = []
+    try:
+        readers = _readers(viewer, table, days)
+    except Exception:  # noqa: BLE001
+        readers = []
+    lines = []
+    if writers:
+        lines.append(f"<b>{short}</b> is written by "
+                     + _entity_links(writers, "last_write"))
+    if readers:
+        lines.append(f"<b>{short}</b> is read by "
+                     + _entity_links(readers, "last_read"))
+    if lines:
+        st.markdown('<div class="uc-muted" style="margin:6px 0;">'
+                    + "<br>".join(lines) + "</div>", unsafe_allow_html=True)
+
+
+def render_column_lineage(viewer, table, days):
+    """Which upstream columns feed each column of ``table``."""
+    with st.expander(f"Column lineage — {table.split('.')[-1]}", expanded=False):
+        try:
+            df = _column_lineage(viewer, table, days)
+        except Exception as exc:  # noqa: BLE001
+            st.warning("Column lineage could not be read: "
+                       f"{str(exc).splitlines()[0][:200]}. Grant SELECT on "
+                       "system.access.column_lineage.")
+            return
+        if df is None or df.empty:
+            st.markdown(f'<div class="uc-muted">No column lineage recorded for '
+                        f"this table in the last {days} days.</div>",
+                        unsafe_allow_html=True)
+            return
+        rows = "".join(
+            f'<tr><td><code>{ui.esc(r["target_column"])}</code></td>'
+            f'<td><code>{ui.esc(r["source_table"])}</code></td>'
+            f'<td><code>{ui.esc(r["source_column"])}</code></td>'
+            f'<td class="uc-muted">{ui.esc(r["last_seen"])}</td></tr>'
+            for _, r in df.head(MAX_PERM_ROWS).iterrows())
+        st.markdown('<table class="uc"><tr><th>Column</th><th>From table</th>'
+                    '<th>From column</th><th>Last seen</th></tr>'
+                    f"{rows}</table>", unsafe_allow_html=True)
 
 
 def render_permissions(perms, layer_filter, group_filter):
@@ -448,10 +606,17 @@ def render_tags(tags_summary, layer_filter, perms):
             for t in info["column_tags"]
         )
         sec = ""
-        if info.get("rls"):
+        if info.get("rls") and not info.get("abac_filters"):
             sec += ui.pill("RLS", "#ab4057")
         if info.get("cls"):
             sec += ui.pill(f"CLS x{info['cls']}", "#ffab00", dark_text=True)
+        for f in info.get("abac_filters") or []:
+            sec += ui.pill(f"ABAC row filter: {f}", "#ab4057")
+        for col, pols in (info.get("abac_masked") or {}).items():
+            sec += ui.pill(f"ABAC mask: {col} ({', '.join(pols)})", "#ffab00",
+                           dark_text=True)
+        for p in info.get("abac_uncertain") or []:
+            sec += ui.pill(f"ABAC {p}: conditions not evaluated", ui.MUTED)
         if not (pills or col_pills or sec):
             continue
         any_shown = True
@@ -461,9 +626,13 @@ def render_tags(tags_summary, layer_filter, perms):
             f"<td>{col_pills or '<span class=uc-muted>—</span>'}</td>"
             f"<td>{sec or '<span class=uc-muted>—</span>'}</td></tr>"
         )
+    errs = {i.get("abac_error") for i in tags_summary.values()} - {None}
+    for e in errs:
+        st.warning(e)
     if not any_shown:
-        st.markdown('<div class="uc-muted">No tags, RLS, or masks found on the '
-                    "tables in this chain.</div>", unsafe_allow_html=True)
+        st.markdown('<div class="uc-muted">No tags, RLS, masks or ABAC policies '
+                    "found on the tables in this chain.</div>",
+                    unsafe_allow_html=True)
         return
     header = ("<tr><th>Table</th><th>Table Tags</th><th>Column Tags</th>"
               "<th>Security</th></tr>")
@@ -776,7 +945,8 @@ def narrow_large_schema(viewer, catalog, schema, base, limit, cfg):
 # --------------------------------------------------------------------------- #
 @st.fragment
 def render_results(graph, chain, tags_summary, perms, pii_findings, health,
-                   tables, progressive=False, viewer="", scope=(None, None)):
+                   tables, progressive=False, viewer="", scope=(None, None),
+                   health_notes=None, days=90):
     with st.sidebar:
         st.markdown('<div class="uc-header">Filter by Layer</div>',
                     unsafe_allow_html=True)
@@ -853,21 +1023,30 @@ def render_results(graph, chain, tags_summary, perms, pii_findings, health,
         render_catalog_legend(graph)
         sel = None
         try:
-            nodes, edges = build_flow_elements(
-                graph, focus=focus, palette=ui.current_palette())
-            # Key on node set + selection so selecting re-mounts the component
-            # (the selected-node ring updates); a display-filter change keeps the
-            # same key so drag positions survive. Deterministic layered positions
-            # + ManualLayout mean re-mounts never overlap.
+            # The component is keyed on the node set only, so a click never
+            # re-mounts it (re-mounting reloads its iframe and can blank the
+            # page). Its state lives in session_state and is replaced only when
+            # the graph or the selection changes; the new state's newer
+            # timestamp makes the component update in place. Re-creating the
+            # state on every run would make it re-render endlessly.
             node_sig = "|".join(sorted(graph.nodes))
             focus_sig = "|".join(sorted(focus))
             flow_key = "ucflow_" + hashlib.md5(
-                (node_sig + "##" + focus_sig).encode()).hexdigest()[:10]
+                node_sig.encode()).hexdigest()[:10]
+            state_sig = flow_key + "##" + focus_sig + "##" + str(
+                ui.current_palette())
+            if st.session_state.get("_flow_sig") != state_sig:
+                nodes, edges = build_flow_elements(
+                    graph, focus=focus, palette=ui.current_palette())
+                st.session_state["_flow_state"] = StreamlitFlowState(nodes,
+                                                                     edges)
+                st.session_state["_flow_sig"] = state_sig
             fs = streamlit_flow(
-                flow_key, StreamlitFlowState(nodes, edges),
+                flow_key, st.session_state["_flow_state"],
                 layout=ManualLayout(), fit_view=True, height=680,
                 get_node_on_click=True, show_controls=True,
             )
+            st.session_state["_flow_state"] = fs
             sel = getattr(fs, "selected_id", None)
         except Exception as exc:
             st.error(f"Graph rendering failed: {exc}")
@@ -896,6 +1075,18 @@ def render_results(graph, chain, tags_summary, perms, pii_findings, health,
 
         ui.section("Lineage Chain", "git-branch")
         render_chain(chain, tags_summary)
+        # Column lineage for the clicked table, else the table that was picked
+        # (flow_root is the single picked table in both lineage modes).
+        col_target = selected[0] if len(selected) == 1 else None
+        if col_target is None:
+            root = st.session_state.get("flow_root")
+            if root and root in graph.nodes:
+                col_target = root
+        if col_target is None and len(tables) == 1:
+            col_target = tables[0]
+        if col_target and str(col_target).count(".") == 2:
+            render_writers(viewer, col_target, days)
+            render_column_lineage(viewer, col_target, days)
 
     with tab_access:
         a_stats = permissions_stats(perms_v)
@@ -914,6 +1105,8 @@ def render_results(graph, chain, tags_summary, perms, pii_findings, health,
 
     with tab_health:
         render_table_health(health_v)
+        for note in health_notes or []:
+            st.caption(note)
 
     with tab_tags:
         render_tags(tags_v, layer_filter, perms_v)
@@ -1015,6 +1208,7 @@ def main():
     )
 
     layer_rules_key = str(cfg.get("layer_rules"))
+    days = int(cfg.get("lineage_days", 90))
     roles_key = str(cfg.get("tag_roles"))
     progressive = (not schema_mode) and lineage_mode == MODE_STEP
 
@@ -1034,7 +1228,7 @@ def main():
         expanded = st.session_state.get("flow_expanded", [root])
         try:
             graph = build_visible_graph(
-                root, expanded, lambda n: _neighbors(viewer, n, n == root),
+                root, expanded, lambda n: _neighbors(viewer, n, n == root, days),
                 cfg.get("layer_rules"))
         except Exception as exc:
             st.error(f"Lineage traversal failed: {exc}")
@@ -1049,7 +1243,8 @@ def main():
         try:
             with st.spinner("Tracing lineage across catalogs…"):
                 graph, chain, l_stats = _lineage(
-                    viewer, tuple(targets), max_hops, layer_rules_key, walk)
+                    viewer, tuple(targets), max_hops, layer_rules_key, walk,
+                    days)
         except Exception as exc:
             st.error(f"Lineage traversal failed: {exc}")
             return
@@ -1077,17 +1272,37 @@ def main():
         tags_summary, t_stats = {}, {"distinct_tags": 0, "rls_tables": 0,
                                      "masked_columns": 0}
 
+    health_notes: list[str] = []
     try:
-        pii_findings, pii_st = _pii(viewer, tables, roles_key, tags_summary)
+        pii_findings, pii_st, dc_error = _pii(viewer, tables, roles_key,
+                                              tags_summary)
+        if dc_error:
+            health_notes.append(
+                "Sensitive columns are found by column name, because "
+                "Databricks Data Classification results aren't readable by the "
+                "app. An account admin can grant SELECT on "
+                "system.data_classification.results to use them.")
     except Exception as exc:
         st.warning(f"Sensitive-data scan failed: {exc}")
         pii_findings, pii_st = pd.DataFrame(), {"sensitive_columns": 0,
                                                 "unclassified_pii": 0}
 
+    # Data quality, reads, size, certification, access-request signals.
+    signals = None
+    try:
+        downstream = tuple(sorted((n, graph.out_degree(n)) for n in tables
+                                  if n in graph))
+        signals = _signals(viewer, tables, days, roles_key, downstream,
+                           tags_summary)
+        health_notes.extend(signals.get("notes") or [])
+    except Exception as exc:  # noqa: BLE001
+        health_notes.append(f"Extra health signals unavailable: {exc}")
+
     # Consolidated per-table governance findings (pure — no queries).
     try:
         health = build_health_findings(list(tables), tags_summary,
-                                       pii_findings, table_meta, perms)
+                                       pii_findings, table_meta, perms,
+                                       signals)
     except Exception as exc:
         st.warning(f"Health checks failed: {exc}")
         health = pd.DataFrame()
@@ -1106,7 +1321,7 @@ def main():
     else:
         scope = (scope_catalog, scope_schema)
     render_results(graph, chain, tags_summary, perms, pii_findings, health,
-                   tables, progressive, viewer, scope)
+                   tables, progressive, viewer, scope, health_notes, days)
 
 
 # Executed by st.navigation in app.py (the entrypoint router).

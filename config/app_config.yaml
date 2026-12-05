@@ -20,6 +20,10 @@ query_identity: app
 # Lineage walk depth (max hops in each direction).
 max_hops: 5
 
+# How far back lineage, reads and column lineage look (days). Unity Catalog
+# keeps lineage for 395 days by default.
+lineage_days: 90
+
 # Max tables a whole-schema pick may graph before the user is required to
 # narrow the scope (by layer, tag, name, or group) or pick a single table.
 max_graph_tables: 50

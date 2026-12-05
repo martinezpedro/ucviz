@@ -83,7 +83,10 @@ Your browser ──► UCViz (Databricks App) ──► SQL warehouse ──► 
 | Lineage graph (Step-by-step) | `system.access.table_lineage` per node, the real-time lineage API for the starting table, plus registered external lineage |
 | Who has access, owners | `information_schema` privilege views (`catalog_privileges`, `schema_privileges`, `table_privileges`) and owner columns of `catalogs`, `schemata`, `tables` |
 | Tags, masks, row filters | `information_schema` `table_tags`, `column_tags`, `column_masks`, `row_filters` |
-| Sensitive-column checks (Table Health) | column names from `information_schema.columns` |
+| ABAC policies (tag-based masks and row filters) | `information_schema.abac_policy_definitions`, matched against column and table tags |
+| Sensitive-column checks (Table Health) | Databricks Data Classification results if the app can read them, otherwise column names from `information_schema.columns` |
+| Data quality, reads, size (Table Health) | `system.data_quality_monitoring.table_results`, `system.access.table_lineage`, `system.storage.table_metrics_history` — each only if readable |
+| Who wrote each lineage hop; column lineage | `entity_metadata` in `system.access.table_lineage`; `system.access.column_lineage` |
 | User / group / service principal labels | the workspace identity directory (SCIM) |
 
 ### How the lineage trace works
@@ -151,7 +154,15 @@ link with a colleague who has access to the app.
   the left of each node = its catalog (see the "Catalogs in this lineage"
   legend). Click a node to select it: it gets a highlighted border, its edges
   animate, and every other tab narrows to it. **Clear** (top right) removes the
-  selection. Below the graph, **Lineage Chain** lists every hop as text.
+  selection. Below the graph, **Lineage Chain** lists every hop as text, with
+  the job, pipeline, notebook, dashboard or query that wrote it (linked when
+  possible). Under it, **written by** lists what writes the picked table, and
+  **read by** lists what reads it — Genie spaces, dashboards, apps, jobs and
+  notebooks, by name (a name the app isn't allowed to see shows its ID). These
+  are workspace objects, not Unity Catalog objects, so they appear in these
+  lines rather than as nodes in the graph. Views are never "written": a Genie space or dashboard querying a
+  view shows up under **read by**. With one table selected, **Column lineage**
+  shows which upstream columns feed each of its columns.
 - **Access** — one row per principal per table: **Principal** (with a
   user / group / service principal label), **Access Via** (Direct, inherited
   from Schema or Catalog, or Owner), **Privilege** and **Status**.
@@ -162,8 +173,9 @@ link with a colleague who has access to the app.
   schema; **Filter principal** narrows by name.
 - **Table Health** — governance findings for the tables in view, most severe
   first, each with a suggested fix (see "Reading the results").
-- **Tags** — table tags, column tags, row-level security (RLS) and column
-  masks (CLS) per table.
+- **Tags** — table tags, column tags, row-level security (RLS), column masks
+  (CLS), and **ABAC** policies: which columns a tag-based policy masks, and
+  which tables it row-filters.
 
 The cards at the top summarise the whole scope: hops, tables in the chain,
 principals with access, health warnings, distinct tags, tables with RLS,
@@ -179,7 +191,9 @@ principals…"); after that it's cached for 10 minutes.
    **Principal**, or type one in **…or type one** (a user's email, a group
    name, or a service principal's application ID).
 2. For a user, **Include access through group membership** adds what the
-   user's groups were granted. **Include `account users`** adds the group every
+   user's groups were granted. When you look **yourself** up, every group with
+   a grant is checked with your own sign-in, so groups inside groups count.
+   For other users only their direct groups are followed (the page says so). **Include `account users`** adds the group every
    user belongs to — it's off by default because it usually matches a lot.
 3. The top table lists every **catalog** with access, the privileges on the
    catalog itself, and **Via** (direct, or which group).
@@ -189,8 +203,9 @@ principals…"); after that it's cached for 10 minutes.
 
 ### Admin (UCViz administrators only)
 
-- **Catalog Access** — which catalogs UCViz shows, default hops, and the table
-  limit before narrowing is required. **Save** applies right away for everyone
+- **Catalog Access** — which catalogs UCViz shows, default hops, the table
+  limit before narrowing is required, and the **lineage lookback** (30–395
+  days; default 90) used by lineage, read checks and column lineage. **Save** applies right away for everyone
   and is kept through restarts, updates and installer re-runs — no reinstall.
   Leave the list empty to show every catalog the app can see, including
   catalogs created later. **Access Check** tells you, per catalog, whether the
@@ -235,13 +250,23 @@ rules.
 
 | Check | Severity | What it means |
 |---|---|---|
-| Unclassified sensitive data | High | A column name looks sensitive but has no classification tag or mask. |
-| Sensitive column not masked | High | The column is classified as sensitive but has no column mask. |
+| Unclassified sensitive data | High | Data Classification (or the column name) says the column is sensitive, but it has no classification tag or mask. |
+| Sensitive column not masked | High | The column is classified as sensitive but has no column mask and no ABAC policy masks it. |
+| Data quality unhealthy | High | Anomaly detection reports stale (freshness) or incomplete data. |
 | Over-permissioned | High | A broad principal has access. |
 | No tags / classification | Medium | The table has no tags at all. |
 | No owner set | Medium | No accountable owner. |
 | No effective access | Medium | No grants and no owner — unreachable. |
+| Deprecated but still used | Medium | Tagged `system.certification_status = deprecated`, but tables are still built from it or it was read recently. |
+| Large unused table | Medium | No reads recorded in the lookback period and over 10 GB. |
 | Missing documentation | Low | The table has no description. |
+| No recorded reads | Low | Nothing in Unity Catalog lineage read it in the lookback period (reads from outside Databricks aren't recorded). |
+| No access-request destination | Low | Users who find the table can't request access to it. |
+
+Some checks depend on system tables the app may not be allowed to read (data
+quality results, table sizes, classification results). When one isn't
+readable, the check is skipped — never guessed — and a note under Table Health
+says which grant turns it on.
 
 Each finding comes with a suggested SQL statement. **Review it before running
 it** — tag names and values must follow your organisation's tag policies.
@@ -274,7 +299,10 @@ tag, otherwise **Unclassified — review**.
 - **Group membership.** Principal Access can only fold in a user's groups if
   the app can read group membership from the identity directory; otherwise it
   says so and shows the user's direct access. Groups inside groups (nested
-  groups) are not expanded.
+  groups) are followed only when you look yourself up.
+- **ABAC conditions** are evaluated from the policy's tag conditions
+  (`hasTag`, `hasTagValue` with AND / OR / NOT). A policy whose condition can't
+  be evaluated is listed as "conditions not evaluated" instead of guessed.
 - **Sensitive-data detection is name-based.** It flags `email` or `ssn` columns
   by name; it can't find sensitive data hidden in a column called `notes`, and
   it may flag a column that only looks sensitive. Treat results as a review
@@ -526,7 +554,8 @@ GRANT READ METADATA ON METASTORE TO `<app-sp-application-id>`;
 - The app saves Admin settings to `/Workspace/Shared/<app>_settings/` (the
   installer gives the app's service principal Can Manage on that folder).
 - Bind a SQL warehouse to the app as the resource `sql-warehouse-id`.
-- Keep the app's **user authorization** with the `sql` scope enabled — the
+- Keep the app's **user authorization** with the `sql` and `genie` scopes
+  enabled (`genie` lets UCViz show the names of Genie spaces you can see) — the
   Admin page uses it to check the signed-in user's groups.
 - Grant **Can Use** on the app only to the people who should see
   who-has-access-to-what.
@@ -542,9 +571,10 @@ GRANT READ METADATA ON METASTORE TO `<app-sp-application-id>`;
 | `query_identity` | `app` (default: the service principal runs all queries) or `viewer` (on-behalf-of-user: SQL runs as the signed-in user; set by the installer's *Queries run as* box). |
 | `max_hops` | Default lineage depth. |
 | `max_graph_tables` | Table count above which a whole-scope pick must be narrowed. |
+| `lineage_days` | Lookback in days for lineage, read checks and column lineage. |
 | `layer_rules` | Name substring → layer. |
 | `tag_roles`, `high_sensitivity_values` | Tag key roles and red values. |
-| `settings_path` | Workspace file with the Admin page's saved settings (set by the installer). Its values override this file for `catalogs`, `max_hops`, `max_graph_tables`, `layer_rules`, `tag_roles` and `high_sensitivity_values`. |
+| `settings_path` | Workspace file with the Admin page's saved settings (set by the installer). Its values override this file for `catalogs`, `max_hops`, `max_graph_tables`, `lineage_days`, `layer_rules`, `tag_roles` and `high_sensitivity_values`. |
 
 ### Troubleshooting checklist
 
