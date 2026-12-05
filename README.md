@@ -26,8 +26,9 @@ are all dynamic or admin-configured. Nothing is hardcoded to a customer.
   table by name; **All schemas** lists a whole catalog.
 - **Cross-catalog lineage** (Full trace mode, default): a bounded BFS over
   `system.access.table_lineage` — metastore-wide, so a Gold table in a gold
-  catalog traces back through the silver and bronze *catalogs* — merged with
-  the real-time lineage API. Upstream (and optionally downstream), cycle-safe,
+  catalog traces back through the silver and bronze *catalogs* — topped up
+  by the real-time lineage API for the picked table only (that API is limited
+  to ~300 calls/hour per account), plus registered external lineage. Upstream (and optionally downstream), cycle-safe,
   max depth from the **Max Lineage Hops** slider (default 5), capped at 300
   nodes. Each node carries a stripe in its catalog's color, with a catalog
   legend. **Step-by-step** mode keeps the original click-to-expand behaviour.
@@ -42,7 +43,7 @@ are all dynamic or admin-configured. Nothing is hardcoded to a customer.
   graph and requires narrowing by **layer, tag/domain value, table-name search,
   or group-with-access** (or drilling to a single table) — no silent truncation.
 - Walk `system.access.table_lineage` both directions (iterative BFS, max _N_
-  hops) plus the near-real-time lineage REST API — sources **and** consumers.
+  hops) — sources **and** consumers.
 - Render a left-to-right **React-Flow** graph (Sources → Bronze → Silver →
   Gold → Consumers); **click any node** to focus the tabs on that one table.
 - **Effective Access** per table: who can actually reach it — direct table
@@ -82,14 +83,14 @@ UC_Visualizer/                    # deploy root (== "ucviz/")
 │   ├── access_scope.py           # v2 extension point: per-group catalog scoping
 │   ├── governance.py             # Table Health (WAF-mapped findings)
 │   ├── pii_scan.py               # name-based sensitive-column scan
-│   ├── lineage_api.py            # real-time lineage REST API (app SP)
+│   ├── lineage_api.py            # real-time lineage + external lineage REST (app SP)
+│   ├── access_check.py           # why a catalog is empty + Admin access check
 │   ├── tags_lookup.py            # tags, classification, RLS, CLS, ABAC
-│   ├── external_sources.py       # External Metadata / External Lineage (SDK)
 │   ├── visualization.py          # streamlit-flow (React-Flow) graph elements
 │   ├── icons.py                  # Lucide inline-SVG helper
 │   └── ui.py                     # shared theme + pill/badge/stat renderers
 ├── config/
-│   └── app_config.yaml           # admin-managed catalogs, layers, tag roles
+│   └── app_config.yaml           # deploy-time defaults (Admin saves go to settings_path)
 ├── scripts/
 │   └── seed_cross_catalog_demo.py # optional synthetic catalog-per-layer demo
 └── assets/
@@ -135,10 +136,9 @@ GRANT USE SCHEMA  ON SCHEMA  system.access TO `ucviz-sp`;
 GRANT SELECT ON TABLE system.access.table_lineage  TO `ucviz-sp`;
 GRANT SELECT ON TABLE system.access.column_lineage TO `ucviz-sp`;
 GRANT USE SCHEMA  ON SCHEMA  system.information_schema TO `ucviz-sp`;
--- metadata visibility on every catalog UCViz should cover:
-GRANT BROWSE, USE CATALOG, USE SCHEMA ON CATALOG <catalog_name> TO `ucviz-sp`;
--- required to see other principals' grants (see PREREQUISITES.md §5):
-GRANT MANAGE ON CATALOG <catalog_name> TO `ucviz-sp`;
+-- read-only metadata (incl. everyone's grants) for every current and future
+-- catalog; needs a metastore admin (see PREREQUISITES.md §5):
+GRANT READ METADATA ON METASTORE TO `ucviz-sp`;
 ```
 
 Viewers need only `CAN_USE` on the app. Details: PREREQUISITES.md §5.
@@ -180,28 +180,28 @@ take up to ~1 hour to show the new edges.
 
 ## Notes & limitations (V1)
 
-- **Config persistence:** the Admin panel writes `config/app_config.yaml`. If
-  the deployed app's filesystem is read-only, edits are held in session state
-  and offered as a YAML download to redeploy. (V2: store config in a UC volume
-  or table so edits persist without redeploy.)
+- **Config persistence:** the Admin page saves catalogs, limits, layer rules
+  and tag roles (as the app SP) to a workspace file outside the deployed source
+  (`settings_path`, created by the installer), so edits survive restarts,
+  redeploys and installer re-runs.
 - **Admin gate:** access to the Admin page checks the signed-in user's direct
   SCIM groups against `admin_groups` and fails closed (denied) when groups
-  can't be resolved. External Sources registration is off by default
-  (`enable_external_source_writes: false`).
-- **External Metadata / External Lineage** SDK surfaces are new; calls probe
-  for available attribute names and degrade gracefully.
+  can't be resolved.
+- **External lineage** registered in Unity Catalog (GA) is read and drawn as
+  external nodes; register it in Catalog Explorer or with the External
+  Lineage API — UCViz doesn't write it.
 - Read-only: no grant/revoke or policy edits in V1 (see roadmap).
 
 ## Deployment notes — validate in your environment
 
-- **`MANAGE` is required (verified).** Without it the SP only sees its own
-  grants, so the Access / Catalog & Schema Grants / Principal Access views are
-  nearly empty. Grant `MANAGE` at catalog level on each covered catalog.
+- **Grant visibility needs `READ METADATA` (or `MANAGE`).** Without one of
+  them the SP only sees its own grants, so the Access / Catalog & Schema Grants
+  / Principal Access views are nearly empty. `READ METADATA ON METASTORE` is
+  read-only and covers future catalogs; Admin → Access Check verifies it.
 - **App service principal grants.** The SP needs `USE CATALOG` on `system`,
   `USE SCHEMA` + `SELECT` on `system.access` (table lineage) and on
-  `system.information_schema`, plus metadata visibility on every target
-  catalog (`BROWSE`, or `USE CATALOG`/`USE SCHEMA`/`SELECT`) so the lineage API
-  and information_schema return their objects. `system.access` grants must be
+  `system.information_schema`, plus `READ METADATA` on the metastore so the
+  lineage API and information_schema return every catalog's objects. `system.access` grants must be
   made by an account/metastore admin. Viewers only need `CAN_USE` on the app
   (see "Which identity runs what"); full list in PREREQUISITES.md §5.
 - **information_schema visibility.** It only returns objects visible to the

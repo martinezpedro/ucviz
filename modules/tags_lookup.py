@@ -30,6 +30,14 @@ def role_for_tag(tag_name: str, tag_roles: dict) -> str:
     return ROLE_OTHER
 
 
+# Every read uses ``system.information_schema`` filtered by catalog: a
+# catalog's own ``<catalog>.information_schema`` needs USE CATALOG, while the
+# system views honor READ METADATA (the recommended app grant) on their own.
+def _lit(value) -> str:
+    """Escape a value for a single-quoted SQL string literal."""
+    return str(value or "").replace("'", "''")
+
+
 def _q(catalog, query) -> pd.DataFrame:
     try:
         return run_query(query)
@@ -52,11 +60,11 @@ def list_schema_tag_values(catalog: str, schema: str | None,
     safe_s = (schema or "").replace("'", "")
     if not safe_c:
         return []
-    where = f"WHERE schema_name = '{safe_s}'" if safe_s else ""
+    where = f"AND schema_name = '{safe_s}'" if safe_s else ""
     df = _q(safe_c, f"""
         SELECT DISTINCT tag_name, tag_value
-        FROM `{safe_c}`.information_schema.table_tags
-        {where}
+        FROM system.information_schema.table_tags
+        WHERE catalog_name = '{_lit(safe_c)}' {where}
     """)
     if df.empty:
         return []
@@ -80,8 +88,8 @@ def tables_with_tag(catalog: str, schema: str | None, tag_name: str,
     schema_clause = f"schema_name = '{safe_s}' AND " if safe_s else ""
     df = _q(safe_c, f"""
         SELECT DISTINCT schema_name, table_name
-        FROM `{safe_c}`.information_schema.table_tags
-        WHERE {schema_clause}tag_name = '{safe_n}'
+        FROM system.information_schema.table_tags
+        WHERE catalog_name = '{_lit(safe_c)}' AND {schema_clause}tag_name = '{safe_n}'
           AND tag_value = '{safe_v}'
     """)
     if df.empty:
@@ -98,8 +106,8 @@ def fetch_table_tags(full_name: str) -> pd.DataFrame:
         catalog,
         f"""
         SELECT tag_name, tag_value
-        FROM `{catalog}`.information_schema.table_tags
-        WHERE schema_name = '{schema}' AND table_name = '{table}'
+        FROM system.information_schema.table_tags
+        WHERE catalog_name = '{_lit(catalog)}' AND schema_name = '{schema}' AND table_name = '{table}'
         """,
     )
 
@@ -112,8 +120,8 @@ def fetch_column_tags(full_name: str) -> pd.DataFrame:
         catalog,
         f"""
         SELECT column_name, tag_name, tag_value
-        FROM `{catalog}`.information_schema.column_tags
-        WHERE schema_name = '{schema}' AND table_name = '{table}'
+        FROM system.information_schema.column_tags
+        WHERE catalog_name = '{_lit(catalog)}' AND schema_name = '{schema}' AND table_name = '{table}'
         """,
     )
 
@@ -127,8 +135,8 @@ def fetch_row_filters(full_name: str) -> pd.DataFrame:
         catalog,
         f"""
         SELECT *
-        FROM `{catalog}`.information_schema.row_filters
-        WHERE table_schema = '{schema}' AND table_name = '{table}'
+        FROM system.information_schema.row_filters
+        WHERE table_catalog = '{_lit(catalog)}' AND table_schema = '{schema}' AND table_name = '{table}'
         """,
     )
 
@@ -142,8 +150,8 @@ def fetch_column_masks(full_name: str) -> pd.DataFrame:
         catalog,
         f"""
         SELECT *
-        FROM `{catalog}`.information_schema.column_masks
-        WHERE table_schema = '{schema}' AND table_name = '{table}'
+        FROM system.information_schema.column_masks
+        WHERE table_catalog = '{_lit(catalog)}' AND table_schema = '{schema}' AND table_name = '{table}'
         """,
     )
 
@@ -165,10 +173,11 @@ def fetch_abac_policies(limit: int = 500) -> pd.DataFrame:
 
 def _fetch_schema_frame(catalog, schema, view, schema_col) -> pd.DataFrame:
     """One query for a whole schema from an information_schema ``view``."""
+    cat_col = "catalog_name" if schema_col == "schema_name" else "table_catalog"
     return _q(
         catalog,
-        f"SELECT * FROM `{catalog}`.information_schema.{view} "
-        f"WHERE {schema_col} = '{schema}'",
+        f"SELECT * FROM system.information_schema.{view} "
+        f"WHERE {cat_col} = '{_lit(catalog)}' AND {schema_col} = '{_lit(schema)}'",
     )
 
 

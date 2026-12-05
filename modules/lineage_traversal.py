@@ -50,52 +50,6 @@ def classify_layer(full_name: str, layer_rules: list[dict] | None = None) -> str
     return LAYER_UNKNOWN
 
 
-def list_tables(catalogs: list[str] | None = None) -> list[str]:
-    """Return fully-qualified tables for the dropdown.
-
-    When ``catalogs`` is empty, scans metastore-wide via
-    ``system.information_schema.tables``; otherwise unions each catalog's own
-    information schema (which only requires access to that catalog).
-    """
-    if catalogs:
-        frames = []
-        for cat in catalogs:
-            safe = cat.replace("`", "")
-            q = f"""
-                SELECT table_catalog, table_schema, table_name
-                FROM `{safe}`.information_schema.tables
-                WHERE table_schema <> 'information_schema'
-            """
-            try:
-                frames.append(run_query(q))
-            except Exception:
-                continue
-        if not frames:
-            return []
-        import pandas as pd
-
-        df = pd.concat(frames, ignore_index=True)
-    else:
-        q = """
-            SELECT table_catalog, table_schema, table_name
-            FROM system.information_schema.tables
-            WHERE table_schema <> 'information_schema'
-              AND table_catalog <> 'system'
-        """
-        df = run_query(q)
-
-    if df.empty:
-        return []
-    names = (
-        df["table_catalog"].astype(str)
-        + "."
-        + df["table_schema"].astype(str)
-        + "."
-        + df["table_name"].astype(str)
-    )
-    return sorted(names.unique().tolist())
-
-
 # --------------------------------------------------------------------------- #
 # Cascading table picker
 #
@@ -104,35 +58,35 @@ def list_tables(catalogs: list[str] | None = None) -> list[str]:
 # the picker resolves catalog -> schema -> table and scopes each query.
 # --------------------------------------------------------------------------- #
 def list_catalogs(allowed: list[str] | None = None) -> list[str]:
-    """List catalogs, optionally restricted to the admin-configured set."""
-    try:
-        df = run_query(
-            "SELECT catalog_name FROM system.information_schema.catalogs "
-            "WHERE catalog_name <> 'system' ORDER BY catalog_name"
-        )
-    except Exception:
-        return list(allowed or [])
-    if df.empty:
-        return list(allowed or [])
-    cats = df["catalog_name"].astype(str).tolist()
+    """List catalogs, optionally restricted to the admin-configured set.
+
+    Raises on a read failure so the caller can say what's wrong instead of
+    showing an empty picker.
+    """
+    df = run_query(
+        "SELECT catalog_name FROM system.information_schema.catalogs "
+        "WHERE catalog_name <> 'system' ORDER BY catalog_name"
+    )
+    cats = df["catalog_name"].astype(str).tolist() if not df.empty else []
     if allowed:
         allowed_set = set(allowed)
         cats = [c for c in cats if c in allowed_set]
     return cats
 
 
+# The picker reads ``system.information_schema`` filtered by catalog rather
+# than ``<catalog>.information_schema``: the system views honor BROWSE and
+# READ METADATA, while a catalog's own information_schema needs USE CATALOG —
+# a catalog added in Admin after install would otherwise list no schemas.
+# Every function raises on failure (callers explain it; see access_check).
 def list_schemas(catalog: str) -> list[str]:
     """List schemas within a catalog (excluding information_schema)."""
-    safe = (catalog or "").replace("`", "")
-    if not safe:
+    if not catalog:
         return []
-    try:
-        df = run_query(
-            f"SELECT schema_name FROM `{safe}`.information_schema.schemata "
-            "WHERE schema_name <> 'information_schema' ORDER BY schema_name"
-        )
-    except Exception:
-        return []
+    df = run_query(
+        "SELECT schema_name FROM system.information_schema.schemata "
+        "WHERE catalog_name = :c AND schema_name <> 'information_schema' "
+        "ORDER BY schema_name", {"c": catalog})
     return df["schema_name"].astype(str).tolist() if not df.empty else []
 
 
@@ -142,33 +96,23 @@ def list_schemas_with_tables(catalog: str) -> list[str]:
     Used to pre-select a useful schema: a new catalog also gets an empty
     ``default`` schema, which sorts first.
     """
-    safe = (catalog or "").replace("`", "")
-    if not safe:
+    if not catalog:
         return []
-    try:
-        df = run_query(
-            f"SELECT DISTINCT table_schema FROM `{safe}`.information_schema.tables "
-            "WHERE table_schema <> 'information_schema' ORDER BY table_schema"
-        )
-    except Exception:
-        return []
+    df = run_query(
+        "SELECT DISTINCT table_schema FROM system.information_schema.tables "
+        "WHERE table_catalog = :c AND table_schema <> 'information_schema' "
+        "ORDER BY table_schema", {"c": catalog})
     return df["table_schema"].astype(str).tolist() if not df.empty else []
 
 
 def list_tables_in_catalog(catalog: str, limit: int = 5000) -> list[str]:
     """List fully-qualified tables across every schema of one catalog."""
-    safe_c = (catalog or "").replace("`", "")
-    if not safe_c:
+    if not catalog:
         return []
-    try:
-        df = run_query(
-            f"SELECT table_schema, table_name "
-            f"FROM `{safe_c}`.information_schema.tables "
-            "WHERE table_schema <> 'information_schema' "
-            f"ORDER BY table_schema, table_name LIMIT {int(limit)}"
-        )
-    except Exception:
-        return []
+    df = run_query(
+        "SELECT table_schema, table_name FROM system.information_schema.tables "
+        "WHERE table_catalog = :c AND table_schema <> 'information_schema' "
+        f"ORDER BY table_schema, table_name LIMIT {int(limit)}", {"c": catalog})
     if df.empty:
         return []
     return [f"{catalog}.{s}.{t}" for s, t in
@@ -193,18 +137,15 @@ def search_tables(term: str, catalogs: list[str] | None = None,
             params[f"c{i}"] = c
             keys.append(f":c{i}")
         cat_clause = f" AND table_catalog IN ({', '.join(keys)})"
-    try:
-        df = run_query(
-            "SELECT table_catalog, table_schema, table_name "
-            "FROM system.information_schema.tables "
-            "WHERE table_schema <> 'information_schema' "
-            "AND table_catalog <> 'system' "
-            "AND lower(table_name) LIKE :term" + cat_clause +
-            f" ORDER BY table_catalog, table_schema, table_name LIMIT {int(limit)}",
-            params,
-        )
-    except Exception:
-        return []
+    df = run_query(
+        "SELECT table_catalog, table_schema, table_name "
+        "FROM system.information_schema.tables "
+        "WHERE table_schema <> 'information_schema' "
+        "AND table_catalog <> 'system' "
+        "AND lower(table_name) LIKE :term" + cat_clause +
+        f" ORDER BY table_catalog, table_schema, table_name LIMIT {int(limit)}",
+        params,
+    )
     if df.empty:
         return []
     return [f"{c}.{s}.{t}" for c, s, t in zip(
@@ -214,17 +155,12 @@ def search_tables(term: str, catalogs: list[str] | None = None,
 
 def list_tables_in_schema(catalog: str, schema: str) -> list[str]:
     """List fully-qualified tables within one catalog.schema."""
-    safe_c = (catalog or "").replace("`", "")
-    safe_s = (schema or "").replace("'", "")
-    if not (safe_c and safe_s):
+    if not (catalog and schema):
         return []
-    try:
-        df = run_query(
-            f"SELECT table_name FROM `{safe_c}`.information_schema.tables "
-            f"WHERE table_schema = '{safe_s}' ORDER BY table_name"
-        )
-    except Exception:
-        return []
+    df = run_query(
+        "SELECT table_name FROM system.information_schema.tables "
+        "WHERE table_catalog = :c AND table_schema = :s ORDER BY table_name",
+        {"c": catalog, "s": schema})
     if df.empty:
         return []
     return [f"{catalog}.{schema}.{t}" for t in df["table_name"].astype(str)]
@@ -271,21 +207,28 @@ def _fetch_downstream(frontier: set[str]):
         SELECT
             source_table_full_name,
             target_table_full_name,
+            MAX(target_path)  AS target_path,
             MAX(entity_type)  AS entity_type,
             MAX(created_by)   AS created_by,
             MAX(event_date)   AS last_seen
         FROM system.access.table_lineage
         WHERE source_table_full_name IN ({placeholders})
-          AND target_table_full_name IS NOT NULL
-          AND source_table_full_name <> target_table_full_name
+          AND (target_table_full_name IS NOT NULL OR target_path IS NOT NULL)
+          AND (target_table_full_name IS NULL
+               OR source_table_full_name <> target_table_full_name)
           AND event_date >= current_date() - INTERVAL 90 DAYS
         GROUP BY source_table_full_name, target_table_full_name
     """
     return run_query(query)
 
 
-# Cap on REST lineage calls per graph build (protects schema-wide mode).
-_REST_BUDGET = 200
+# The real-time table-lineage API is rate-limited ACCOUNT-WIDE (about 300
+# calls/hour, shared with every other caller in the account), so the graph is
+# built from system.access.table_lineage and the API only tops up the newest
+# edges around the table(s) the user picked. External lineage isn't in the
+# system tables, so it is read per table from its own endpoint, within a budget.
+_REST_SEED_BUDGET = 5        # table-lineage calls per trace (seed tables only)
+_EXTERNAL_BUDGET = 40        # tables per trace checked for external lineage
 
 # Cap on graph size for a full (non-progressive) trace — a hub table can fan
 # out to thousands of consumers; stop growing the frontier past this.
@@ -293,40 +236,67 @@ MAX_TRACE_NODES = 300
 
 _SYSTEM_TABLE_WARNING = (
     "system.access.table_lineage could not be read by the query identity — "
-    "showing real-time API lineage only (tables the app service principal "
-    "cannot see are omitted). Grant SELECT on system.access.table_lineage."
+    "showing real-time API lineage for the picked table only. Grant SELECT on "
+    "system.access.table_lineage (and USE on system / system.access)."
 )
 
-
-# Parallel real-time API calls per BFS hop (HTTP only — SQL stays on the
-# calling thread, which owns the reused warehouse connection).
+# Parallel real-time API calls (HTTP only — SQL stays on the calling thread,
+# which owns the reused warehouse connection).
 _REST_WORKERS = 8
 
 
-def _start_rest(fetch, nodes, rest_budget: int):
-    """Submit ``fetch(node)`` for up to ``rest_budget`` nodes in parallel.
+class RestBudget:
+    """Per-trace allowance for REST calls; stops everything on a 429."""
 
-    Returns ``(pool, futures, remaining_budget)``; collect with
-    :func:`_collect_rest` after the hop's SQL query has run, so the HTTP calls
-    overlap it instead of adding to it.
+    def __init__(self, seeds: int = _REST_SEED_BUDGET,
+                 external: int = _EXTERNAL_BUDGET):
+        self.seeds = seeds
+        self.external = external
+        self.stopped = False
+        self.external_checked: set[str] = set()
+        self.seed_results: dict[str, dict] = {}
+
+    def take_seeds(self, nodes) -> list[str]:
+        if self.stopped:
+            return []
+        batch = sorted(nodes)[:max(self.seeds, 0)]
+        self.seeds -= len(batch)
+        return batch
+
+    def take_external(self, nodes) -> list[str]:
+        if self.stopped:
+            return []
+        fresh = [n for n in sorted(nodes) if n not in self.external_checked]
+        batch = fresh[:max(self.external, 0)]
+        self.external -= len(batch)
+        self.external_checked.update(batch)
+        return batch
+
+
+def _parallel(fn, nodes, budget: RestBudget, warnings: list):
+    """``[(node, result)]`` for ``fn(node)`` in parallel; records failures.
+
+    A rate-limit (429) stops every further REST call for this trace.
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    batch = sorted(nodes)[:max(rest_budget, 0)]
-    pool = ThreadPoolExecutor(max_workers=_REST_WORKERS)
-    futures = [(n, pool.submit(fetch, n)) for n in batch]
-    return pool, futures, rest_budget - len(batch)
+    from modules.lineage_api import LineageAPIError, describe_error
 
-
-def _collect_rest(pool, futures):
-    """``[(node, results)]`` in submit order; a failed call yields ``[]``."""
+    nodes = list(nodes)
+    if not nodes:
+        return []
     out = []
-    for node, fut in futures:
-        try:
-            out.append((node, fut.result() or []))
-        except Exception:
-            out.append((node, []))
-    pool.shutdown(wait=False)
+    with ThreadPoolExecutor(max_workers=_REST_WORKERS) as pool:
+        futures = [(n, pool.submit(fn, n)) for n in nodes]
+        for node, fut in futures:
+            try:
+                out.append((node, fut.result()))
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, LineageAPIError) and exc.rate_limited:
+                    budget.stopped = True
+                msg = describe_error(exc)
+                if msg not in warnings:
+                    warnings.append(msg)
     return out
 
 
@@ -340,16 +310,39 @@ def _fetch_edges(fetch, frontier, warnings: list):
         return None
 
 
-def _walk_upstream(graph, seeds, max_hops, visited, external_nodes, path_nodes,
-                   rest_budget, warnings):
-    """Backwards BFS (target -> source); mutates ``graph`` and the tracking sets.
+def _add_rest_items(graph, node, items, upstream: bool, visited,
+                    next_frontier, external_nodes, path_nodes):
+    from modules.lineage_api import KIND_PATH, KIND_TABLE
 
-    ``visited`` gives cycle protection (a node is expanded at most once);
-    ``max_hops`` bounds depth and ``MAX_TRACE_NODES`` bounds fan-out.
-    Returns the remaining REST budget.
+    for it in items or []:
+        other = it["name"]
+        if upstream:
+            graph.add_edge(other, node)
+        else:
+            graph.add_edge(node, other)
+        if it["kind"] == KIND_TABLE:
+            if other not in visited:
+                next_frontier.add(other)
+        elif it["kind"] == KIND_PATH:
+            path_nodes.add(other)
+        else:  # KIND_EXTERNAL
+            external_nodes[other] = it.get("system")
+
+
+def _walk(graph, seeds, max_hops, visited, external_nodes, path_nodes,
+          budget: RestBudget, warnings, upstream: bool):
+    """BFS in one direction; mutates ``graph`` and the tracking sets.
+
+    ``upstream=True`` walks target -> source (origins); False walks
+    source -> consumer. ``visited`` gives cycle protection, ``max_hops`` bounds
+    depth and ``MAX_TRACE_NODES`` bounds fan-out.
     """
-    from modules.lineage_api import KIND_PATH, KIND_TABLE, get_upstreams
+    from modules.lineage_api import (DIR_DOWNSTREAM, DIR_UPSTREAM,
+                                     _external_lineage, table_neighbors)
 
+    direction = DIR_UPSTREAM if upstream else DIR_DOWNSTREAM
+    key = "upstream" if upstream else "downstream"
+    fetch_sql = _fetch_upstream if upstream else _fetch_downstream
     frontier = set(seeds)
     hop = 0
     while frontier and hop < max_hops:
@@ -357,86 +350,57 @@ def _walk_upstream(graph, seeds, max_hops, visited, external_nodes, path_nodes,
         next_frontier: set[str] = set()
         visited |= frontier
 
-        pool, futures, rest_budget = _start_rest(get_upstreams, frontier,
-                                                 rest_budget)
-        edges = _fetch_edges(_fetch_upstream, frontier, warnings)
+        edges = _fetch_edges(fetch_sql, frontier, warnings)
         if edges is not None and not edges.empty:
             for _, r in edges.iterrows():
-                target = r["target_table_full_name"]
                 source = r["source_table_full_name"]
-                if target is None:
-                    continue
-                if source is None:
-                    source = r.get("source_path")
-                    if not source:
+                target = r["target_table_full_name"]
+                if upstream:
+                    if target is None:
                         continue
-                    path_nodes.add(source)
+                    if source is None:
+                        source = r.get("source_path")
+                        if not source:
+                            continue
+                        path_nodes.add(source)
+                        graph.add_edge(source, target)
+                        continue
                     graph.add_edge(source, target)
-                    continue
-                graph.add_edge(source, target)
-                if source not in visited:
-                    next_frontier.add(source)
-
-        for target, ups in _collect_rest(pool, futures):
-            for up in ups:
-                source = up["name"]
-                graph.add_edge(source, target)
-                if up["kind"] == KIND_TABLE:
                     if source not in visited:
                         next_frontier.add(source)
-                elif up["kind"] == KIND_PATH:
-                    path_nodes.add(source)
-                else:  # KIND_EXTERNAL
-                    external_nodes[source] = up.get("system")
-
-        if graph.number_of_nodes() >= MAX_TRACE_NODES:
-            _note_truncated(warnings)
-            break
-        if not next_frontier:
-            break
-        frontier = next_frontier
-    return rest_budget
-
-
-def _walk_downstream(graph, seeds, max_hops, visited, external_nodes,
-                     path_nodes, rest_budget, warnings):
-    """Forward BFS (source -> consumer); mutates ``graph`` and tracking sets.
-
-    Returns the remaining REST budget. Finds every table built *from* the seeds.
-    """
-    from modules.lineage_api import KIND_PATH, KIND_TABLE, get_downstreams
-
-    frontier = set(seeds)
-    hop = 0
-    while frontier and hop < max_hops:
-        hop += 1
-        next_frontier: set[str] = set()
-        visited |= frontier
-
-        pool, futures, rest_budget = _start_rest(get_downstreams, frontier,
-                                                 rest_budget)
-        edges = _fetch_edges(_fetch_downstream, frontier, warnings)
-        if edges is not None and not edges.empty:
-            for _, r in edges.iterrows():
-                source = r["source_table_full_name"]
-                target = r["target_table_full_name"]
-                if source is None or target is None:
-                    continue
-                graph.add_edge(source, target)
-                if target not in visited:
-                    next_frontier.add(target)
-
-        for source, dns in _collect_rest(pool, futures):
-            for dn in dns:
-                target = dn["name"]
-                graph.add_edge(source, target)
-                if dn["kind"] == KIND_TABLE:
+                else:
+                    if source is None:
+                        continue
+                    if target is None:
+                        target = r.get("target_path")
+                        if not target:
+                            continue
+                        path_nodes.add(target)
+                        graph.add_edge(source, target)
+                        continue
+                    graph.add_edge(source, target)
                     if target not in visited:
                         next_frontier.add(target)
-                elif dn["kind"] == KIND_PATH:
-                    path_nodes.add(target)
-                else:  # KIND_EXTERNAL
-                    external_nodes[target] = dn.get("system")
+
+        # Freshest edges for the picked table(s) only (hop 1). One call per
+        # seed returns both directions, so the second walk reuses it.
+        if hop == 1:
+            todo = [n for n in frontier if n not in budget.seed_results]
+            for node, nb in _parallel(table_neighbors, budget.take_seeds(todo),
+                                      budget, warnings):
+                budget.seed_results[node] = nb or {}
+            for node in frontier:
+                nb = budget.seed_results.get(node)
+                if nb:
+                    _add_rest_items(graph, node, nb.get(key), upstream,
+                                    visited, next_frontier, external_nodes,
+                                    path_nodes)
+        # Registered external systems (not in the system tables).
+        for node, items in _parallel(lambda n: _external_lineage(n, direction),
+                                     budget.take_external(frontier), budget,
+                                     warnings):
+            _add_rest_items(graph, node, items, upstream, visited,
+                            next_frontier, external_nodes, path_nodes)
 
         if graph.number_of_nodes() >= MAX_TRACE_NODES:
             _note_truncated(warnings)
@@ -444,7 +408,6 @@ def _walk_downstream(graph, seeds, max_hops, visited, external_nodes,
         if not next_frontier:
             break
         frontier = next_frontier
-    return rest_budget
 
 
 def _note_truncated(warnings: list) -> None:
@@ -478,12 +441,15 @@ def build_lineage_graph(
 ) -> nx.DiGraph:
     """Walk lineage from one or more targets and build a data-flow DiGraph.
 
-    Hybrid lineage sources, merged per hop:
-      * ``system.access.table_lineage`` via SQL (viewer/OBO ``sql`` scope) —
-        query & job lineage, works for any catalog the viewer can read.
-      * the real-time lineage REST API via the service principal — captures
-        declarative-pipeline lineage (streaming tables -> materialized views)
-        and registered external origins, which the system table does not record.
+    Lineage sources, merged per hop:
+      * ``system.access.table_lineage`` via SQL — the backbone of the graph
+        (queries, jobs, notebooks, pipelines; tables, views, streaming tables,
+        materialized views), metastore-wide.
+      * the real-time table-lineage REST API (app SP) — for the seed tables
+        only, to catch edges written in the last hour. It is rate-limited
+        account-wide (~300 calls/hour), so see ``RestBudget``.
+      * the External Lineage REST API (app SP) — registered external systems,
+        which the system tables don't record; budgeted per trace.
 
     ``direction`` controls the walk:
       * ``"upstream"``   — trace a product back to its sources.
@@ -510,19 +476,15 @@ def build_lineage_graph(
     path_nodes: set[str] = set()
     visited: set[str] = set()
     warnings: list[str] = []
-    rest_budget = _REST_BUDGET
+    budget = RestBudget()
 
     if direction in ("upstream", "both"):
-        rest_budget = _walk_upstream(
-            graph, targets, max_hops, visited, external_nodes, path_nodes,
-            rest_budget, warnings,
-        )
+        _walk(graph, targets, max_hops, visited, external_nodes, path_nodes,
+              budget, warnings, upstream=True)
     if direction in ("downstream", "both"):
-        # Reset visited so downstream can revisit the seeds as expansion roots.
-        rest_budget = _walk_downstream(
-            graph, targets, max_hops, set(), external_nodes, path_nodes,
-            rest_budget, warnings,
-        )
+        # Fresh visited set so downstream can revisit the seeds as roots.
+        _walk(graph, targets, max_hops, set(), external_nodes, path_nodes,
+              budget, warnings, upstream=False)
 
     _annotate_nodes(graph, external_nodes, path_nodes, layer_rules)
     graph.graph["warnings"] = warnings
@@ -577,24 +539,70 @@ def lineage_stats(graph: nx.DiGraph, target_tables) -> dict:
 # --------------------------------------------------------------------------- #
 # Progressive (on-demand) expansion for the UC-style graph
 # --------------------------------------------------------------------------- #
-def direct_neighbors(table: str) -> dict:
-    """Immediate upstream + downstream neighbors of one table (real-time REST).
+def _fetch_neighbors_sql(table: str):
+    """Both directions of one table from ``system.access.table_lineage``."""
+    return run_query(
+        """
+        SELECT source_table_full_name, MAX(source_path) AS source_path,
+               target_table_full_name, MAX(target_path) AS target_path
+        FROM system.access.table_lineage
+        WHERE (target_table_full_name = :t OR source_table_full_name = :t)
+          AND event_date >= current_date() - INTERVAL 90 DAYS
+        GROUP BY source_table_full_name, target_table_full_name
+        """, {"t": table})
 
-    Returns ``{"upstream": [{name, kind, system}, ...], "downstream": [...]}``.
-    This is the per-node fetch that powers click-to-expand; it reuses the
-    lineage-tracking REST helpers (near-real-time, service-principal auth).
+
+def direct_neighbors(table: str, realtime: bool = False) -> dict:
+    """Immediate upstream + downstream neighbors of one table.
+
+    Powers click-to-expand. Reads the system table (one SQL query) plus
+    external lineage; the rate-limited real-time table-lineage API is called
+    only when ``realtime`` is set (the root table). Returns
+    ``{"upstream": [...], "downstream": [...], "warnings": [...]}``.
     """
-    from modules.lineage_api import get_downstreams, get_upstreams
+    from modules.lineage_api import (KIND_PATH, KIND_TABLE, describe_error,
+                                     external_neighbors, table_neighbors)
+
+    ups: dict[str, dict] = {}
+    dns: dict[str, dict] = {}
+    warnings: list[str] = []
+
+    def add(bucket, item):
+        if item.get("name") and item["name"] != table:
+            bucket.setdefault(item["name"], item)
 
     try:
-        ups = get_upstreams(table)
+        df = _fetch_neighbors_sql(table)
+        for _, r in df.iterrows():
+            src, tgt = r["source_table_full_name"], r["target_table_full_name"]
+            if tgt == table:
+                if src:
+                    add(ups, {"name": src, "kind": KIND_TABLE, "system": None})
+                elif r.get("source_path"):
+                    add(ups, {"name": r["source_path"], "kind": KIND_PATH,
+                              "system": None})
+            if src == table:
+                if tgt:
+                    add(dns, {"name": tgt, "kind": KIND_TABLE, "system": None})
+                elif r.get("target_path"):
+                    add(dns, {"name": r["target_path"], "kind": KIND_PATH,
+                              "system": None})
     except Exception:
-        ups = []
-    try:
-        dns = get_downstreams(table)
-    except Exception:
-        dns = []
-    return {"upstream": ups or [], "downstream": dns or []}
+        warnings.append(_SYSTEM_TABLE_WARNING)
+    calls = [external_neighbors] + ([table_neighbors] if realtime else [])
+    for fn in calls:
+        try:
+            nb = fn(table) or {}
+            for it in nb.get("upstream", []) or []:
+                add(ups, it)
+            for it in nb.get("downstream", []) or []:
+                add(dns, it)
+        except Exception as exc:  # noqa: BLE001
+            msg = describe_error(exc)
+            if msg not in warnings:
+                warnings.append(msg)
+    return {"upstream": list(ups.values()), "downstream": list(dns.values()),
+            "warnings": warnings}
 
 
 def _record_kind(item: dict, external_nodes: dict, path_nodes: set) -> None:
@@ -630,6 +638,7 @@ def build_visible_graph(
     external_nodes: dict[str, str | None] = {}
     path_nodes: set[str] = set()
     visited: set[str] = set()
+    warnings: list[str] = []
     queue = [root]
 
     while queue:
@@ -638,6 +647,9 @@ def build_visible_graph(
             continue
         visited.add(node)
         nb = neighbor_fn(node) or {}
+        for msg in nb.get("warnings", []) or []:
+            if msg not in warnings:
+                warnings.append(msg)
         ups = nb.get("upstream", []) or []
         dns = nb.get("downstream", []) or []
         is_expanded = node in expanded
@@ -667,4 +679,5 @@ def build_visible_graph(
     _annotate_nodes(graph, external_nodes, path_nodes, layer_rules)
     for node in graph.nodes:
         graph.nodes[node].setdefault("expand", "")
+    graph.graph["warnings"] = warnings
     return graph

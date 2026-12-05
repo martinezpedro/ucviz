@@ -189,11 +189,11 @@ def main():
             for g in found:
                 grantees.setdefault(g, f"group: {g}")
             if not found:
-                st.caption("No group memberships could be read for this user "
-                           "— the app service principal needs permission to "
-                           "read SCIM group membership (workspace admin), or "
-                           "the user is in no groups. Showing direct access "
-                           "only.")
+                st.caption("No group memberships could be read for this user, "
+                           "so this shows direct access only. Either the user "
+                           "is in no groups, or the app's service principal "
+                           "can't read group membership (re-run the installer "
+                           "with make_sp_workspace_admin = yes to allow it).")
         if via_all:
             grantees.setdefault("account users", "group: account users")
 

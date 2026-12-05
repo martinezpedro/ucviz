@@ -36,20 +36,53 @@ DIR_UPSTREAM = "UPSTREAM"
 DIR_DOWNSTREAM = "DOWNSTREAM"
 
 
+class LineageAPIError(Exception):
+    """A lineage REST call failed. ``status`` is the HTTP code (0 = no response)."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def rate_limited(self) -> bool:
+        return self.status == 429
+
+
+RATE_LIMIT_WARNING = (
+    "The real-time lineage API is rate-limited right now (Databricks allows "
+    "about 300 calls per hour across the whole account). Showing lineage from "
+    "system.access.table_lineage only, which can lag by about an hour."
+)
+
+
+def describe_error(exc: Exception) -> str:
+    """One-line, user-facing explanation of a lineage REST failure."""
+    if isinstance(exc, LineageAPIError):
+        if exc.rate_limited:
+            return RATE_LIMIT_WARNING
+        if exc.status in (401, 403):
+            return ("The app's service principal isn't allowed to call the "
+                    f"real-time lineage API ({exc}). Showing system-table "
+                    "lineage only.")
+        return f"Real-time lineage API call failed ({exc})."
+    return f"Real-time lineage API call failed ({exc})."
+
+
 def _auth_headers() -> dict:
     """Authenticate as the service principal (full API scope).
 
     The lineage-tracking REST API is not covered by the on-behalf-of-user
-    ``sql`` scope, so the viewer token cannot call it. The app service principal
-    has full API scope; it is granted read access to the demo schemas so it can
-    resolve their lineage (including declarative-pipeline streaming tables /
-    materialized views, which the system table does not record).
+    ``sql`` scope, so the viewer token cannot call it. Raises rather than
+    sending an unauthenticated request.
     """
     try:
         # Config.authenticate() returns the SP's {'Authorization': 'Bearer ...'}.
-        return dict(_cfg.authenticate() or {})
-    except Exception:
-        return {}
+        headers = dict(_cfg.authenticate() or {})
+    except Exception as exc:
+        raise LineageAPIError(0, f"service principal auth failed: {exc}") from exc
+    if not headers:
+        raise LineageAPIError(0, "service principal auth returned no token")
+    return headers
 
 
 def _request(method: str, path: str, query: dict | None = None,
@@ -63,9 +96,20 @@ def _request(method: str, path: str, query: dict | None = None,
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return {}
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return {}  # unknown table / no lineage recorded
+        detail = ""
+        try:
+            detail = json.loads(exc.read().decode("utf-8")).get("message", "")
+        except Exception:
+            pass
+        raise LineageAPIError(exc.code, f"HTTP {exc.code} {detail}".strip()) from exc
+    except LineageAPIError:
+        raise
+    except Exception as exc:
+        raise LineageAPIError(0, str(exc)[:200]) from exc
 
 
 def _parse_lineage_item(item: dict) -> dict | None:
@@ -114,39 +158,35 @@ def _external_lineage(table_full_name: str, direction: str) -> list[dict]:
     return out
 
 
-def _table_lineage(table_full_name: str, key: str) -> list[dict]:
-    """Return normalized entries from the ``upstreams``/``downstreams`` array."""
+def table_neighbors(table_full_name: str) -> dict:
+    """Upstream + downstream tables from ONE table-lineage call.
+
+    The endpoint returns both directions in a single response, and it is
+    rate-limited account-wide (~300/hour), so never call it twice per table.
+    Returns ``{"upstream": [...], "downstream": [...]}``; raises
+    :class:`LineageAPIError` on failure.
+    """
     resp = _request(
         "GET", TABLE_LINEAGE_PATH,
         body={"table_name": table_full_name, "include_entity_lineage": True},
     )
-    out: list[dict] = []
-    seen: set[str] = set()
-    for item in resp.get(key, []) or []:
-        parsed = _parse_lineage_item(item)
-        if parsed and parsed["name"] not in seen:
-            seen.add(parsed["name"])
-            out.append(parsed)
+    out = {}
+    for key, label in (("upstreams", "upstream"), ("downstreams", "downstream")):
+        items, seen = [], set()
+        for item in resp.get(key, []) or []:
+            parsed = _parse_lineage_item(item)
+            if parsed and parsed["name"] not in seen:
+                seen.add(parsed["name"])
+                items.append(parsed)
+        out[label] = items
     return out
 
 
-def get_upstreams(table_full_name: str) -> list[dict]:
-    """Return direct upstream nodes (tables + external origins) for a table."""
-    out = _table_lineage(table_full_name, "upstreams")
-    seen = {n["name"] for n in out}
-    for ext in _external_lineage(table_full_name, DIR_UPSTREAM):
-        if ext["name"] not in seen:
-            seen.add(ext["name"])
-            out.append(ext)
-    return out
+def external_neighbors(table_full_name: str) -> dict:
+    """Registered external origins/sinks (External Lineage) for a table.
 
-
-def get_downstreams(table_full_name: str) -> list[dict]:
-    """Return direct downstream nodes (tables + external sinks) for a table."""
-    out = _table_lineage(table_full_name, "downstreams")
-    seen = {n["name"] for n in out}
-    for ext in _external_lineage(table_full_name, DIR_DOWNSTREAM):
-        if ext["name"] not in seen:
-            seen.add(ext["name"])
-            out.append(ext)
-    return out
+    External lineage is not recorded in the lineage system tables, so this is
+    the only way to see it. ``{"upstream": [...], "downstream": [...]}``.
+    """
+    return {"upstream": _external_lineage(table_full_name, DIR_UPSTREAM),
+            "downstream": _external_lineage(table_full_name, DIR_DOWNSTREAM)}

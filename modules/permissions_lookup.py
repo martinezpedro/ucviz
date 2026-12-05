@@ -57,6 +57,15 @@ def split_name(full_name: str):
 
 
 # --------------------------------------------------------------------------- #
+# Every read uses ``system.information_schema`` filtered by catalog: a
+# catalog's own ``<catalog>.information_schema`` needs USE CATALOG, while the
+# system views honor READ METADATA (the recommended app grant) on their own.
+def _lit(value) -> str:
+    """Escape a value for a single-quoted SQL string literal."""
+    return str(value or "").replace("'", "''")
+
+
+# --------------------------------------------------------------------------- #
 # Fetchers (one query per scope, matching the batched pattern elsewhere)
 # --------------------------------------------------------------------------- #
 def _fetch_schema_privileges(catalog, schema) -> pd.DataFrame:
@@ -67,8 +76,8 @@ def _fetch_schema_privileges(catalog, schema) -> pd.DataFrame:
     q = f"""
         SELECT table_name, grantor, grantee, privilege_type, is_grantable,
                inherited_from
-        FROM `{catalog}`.information_schema.table_privileges
-        WHERE table_schema = '{schema}'
+        FROM system.information_schema.table_privileges
+        WHERE table_catalog = '{_lit(catalog)}' AND table_schema = '{_lit(schema)}'
     """
     try:
         return run_query(q)
@@ -83,8 +92,8 @@ def _fetch_table_meta(catalog, schema) -> pd.DataFrame:
     """Owner + comment for every table in one schema."""
     q = f"""
         SELECT table_name, table_owner, comment
-        FROM `{catalog}`.information_schema.tables
-        WHERE table_schema = '{schema}'
+        FROM system.information_schema.tables
+        WHERE table_catalog = '{_lit(catalog)}' AND table_schema = '{_lit(schema)}'
     """
     try:
         return run_query(q)
@@ -95,8 +104,9 @@ def _fetch_table_meta(catalog, schema) -> pd.DataFrame:
 def _fetch_schema_owner(catalog, schema) -> str | None:
     try:
         df = run_query(
-            f"SELECT schema_owner FROM `{catalog}`.information_schema.schemata "
-            f"WHERE schema_name = '{schema}'"
+            "SELECT schema_owner FROM system.information_schema.schemata "
+            f"WHERE catalog_name = '{_lit(catalog)}' "
+            f"AND schema_name = '{_lit(schema)}'"
         )
         if not df.empty:
             return df["schema_owner"].iloc[0]
@@ -108,9 +118,8 @@ def _fetch_schema_owner(catalog, schema) -> str | None:
 def _fetch_catalog_owner(catalog) -> str | None:
     try:
         df = run_query(
-            "SELECT catalog_owner FROM "
-            f"`{catalog}`.information_schema.catalogs "
-            f"WHERE catalog_name = '{catalog}'"
+            "SELECT catalog_owner FROM system.information_schema.catalogs "
+            f"WHERE catalog_name = '{_lit(catalog)}'"
         )
         if not df.empty:
             return df["catalog_owner"].iloc[0]
@@ -373,12 +382,12 @@ def list_schema_grantees(catalog: str, schema: str | None) -> list[str]:
     safe_s = (schema or "").replace("'", "")
     if not safe_c:
         return []
-    where = f"WHERE table_schema = '{safe_s}'" if safe_s else ""
+    where = f"AND table_schema = '{safe_s}'" if safe_s else ""
     try:
         df = run_query(f"""
             SELECT DISTINCT grantee
-            FROM `{safe_c}`.information_schema.table_privileges
-            {where}
+            FROM system.information_schema.table_privileges
+            WHERE table_catalog = '{_lit(safe_c)}' {where}
         """)
     except Exception:
         return []
@@ -399,8 +408,8 @@ def tables_for_grantee(catalog: str, schema: str | None,
     try:
         df = run_query(f"""
             SELECT DISTINCT table_schema, table_name
-            FROM `{safe_c}`.information_schema.table_privileges
-            WHERE {schema_clause}grantee = '{safe_g}'
+            FROM system.information_schema.table_privileges
+            WHERE table_catalog = '{_lit(safe_c)}' AND {schema_clause}grantee = '{safe_g}'
         """)
     except Exception:
         return []

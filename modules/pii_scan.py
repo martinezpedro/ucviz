@@ -101,8 +101,9 @@ def detect(column_name: str) -> tuple[str, str, str] | None:
 def _fetch_schema_columns(catalog: str, schema: str) -> pd.DataFrame:
     q = f"""
         SELECT table_name, column_name, data_type
-        FROM `{catalog}`.information_schema.columns
-        WHERE table_schema = '{schema}'
+        FROM system.information_schema.columns
+        WHERE table_catalog = '{str(catalog).replace("'", "''")}'
+          AND table_schema = '{str(schema).replace("'", "''")}'
     """
     try:
         return run_query(q)

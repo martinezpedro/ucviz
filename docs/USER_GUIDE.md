@@ -79,11 +79,11 @@ Your browser ──► UCViz (Databricks App) ──► SQL warehouse ──► 
 
 | What you see | Source |
 |---|---|
-| Lineage graph (Full trace) | `system.access.table_lineage` (last 90 days) merged with the real-time lineage API |
-| Lineage graph (Step-by-step) | real-time lineage API |
+| Lineage graph (Full trace) | `system.access.table_lineage` (last 90 days), topped up by the real-time lineage API for the table you picked, plus registered external lineage |
+| Lineage graph (Step-by-step) | `system.access.table_lineage` per node, the real-time lineage API for the starting table, plus registered external lineage |
 | Who has access, owners | `information_schema` privilege views (`catalog_privileges`, `schema_privileges`, `table_privileges`) and owner columns of `catalogs`, `schemata`, `tables` |
 | Tags, masks, row filters | `information_schema` `table_tags`, `column_tags`, `column_masks`, `row_filters` |
-| Sensitive-data scan | column names from `information_schema.columns` |
+| Sensitive-column checks (Table Health) | column names from `information_schema.columns` |
 | User / group / service principal labels | the workspace identity directory (SCIM) |
 
 ### How the lineage trace works
@@ -94,15 +94,20 @@ Your browser ──► UCViz (Databricks App) ──► SQL warehouse ──► 
   current frontier, across **all catalogs**, until there are no more parents,
   the **Max Lineage Hops** limit is reached, or the graph hits 300 tables. A
   table is never expanded twice, so circular lineage can't loop forever.
-- **Step-by-step (real-time API)** shows the table and its direct neighbours.
-  Nodes marked **＋** have more lineage; click one to reveal its next hop.
+- **Step-by-step** shows the table and its direct neighbours. Nodes marked
+  **＋** have more lineage; click one to reveal its next hop.
+- **Why the real-time API is used sparingly.** Databricks limits the real-time
+  lineage API to about 300 calls per hour for the whole account, shared with
+  everything else that calls it. UCViz uses it only for the table you picked;
+  the rest of the graph comes from the system table. If the limit is reached,
+  a message says so and the graph uses the system table only.
 
 ### How fresh is it
 
 - Lineage written in the **last 90 days** is included. Lineage in
   `system.access.table_lineage` can take **up to about an hour** to appear
-  after a table is written; the real-time API (used by both modes) usually
-  shows it within minutes.
+  after a table is written; the real-time API (used for the table you picked)
+  usually shows it within minutes.
 - Grants, tags and owners are read live, then **cached for 5 minutes**. The
   list of catalogs and schemas is cached for 10 minutes, and the identity
   directory for 1 hour. If you just changed a grant, wait a few minutes or
@@ -124,10 +129,10 @@ Your browser ──► UCViz (Databricks App) ──► SQL warehouse ──► 
 | **Catalog** | Pick a catalog, or **★ All catalogs** to search for a table anywhere. Switching to ★ All catalogs keeps the table you had open. |
 | **Schema** | Pick a schema, or **★ All schemas** to work across the whole catalog. A new catalog starts on its first schema that has tables (empty ones such as `default` are skipped). |
 | **Table** | Pick one table, or **★ All tables in this schema / catalog** to graph the whole scope (a whole scope always traces upstream only). With ★ All catalogs, type part of a name in **Find a table**, then pick a match (up to 200 matches are listed). |
-| **Lineage** | **Full trace (cross-catalog)** or **Step-by-step (real-time API)**. |
+| **Lineage** | **Full trace (cross-catalog)** or **Step-by-step**. |
 | **Direction** (Full trace only) | **Upstream + downstream** or **Upstream only**. |
 | **Max Lineage Hops** | How many steps away from the table to trace (1–10, default 5). |
-| **Filter by Layer** | Show only Gold, Silver + Gold, etc. in the Access, Tags and Sensitive Data tabs. |
+| **Filter by Layer** | Show only Gold, Silver + Gold, etc. in the Access and Tags tabs. |
 | **Filter by Group** | Show only rows for one principal in the Access tab. |
 | **Multi-select nodes** | When on, each click adds a table to the selection instead of replacing it. |
 
@@ -159,8 +164,6 @@ link with a colleague who has access to the app.
   first, each with a suggested fix (see "Reading the results").
 - **Tags** — table tags, column tags, row-level security (RLS) and column
   masks (CLS) per table.
-- **Sensitive Data** — columns whose **names** look like personal or sensitive
-  data, whether they're already classified or masked, and a suggested fix.
 
 The cards at the top summarise the whole scope: hops, tables in the chain,
 principals with access, health warnings, distinct tags, tables with RLS,
@@ -186,18 +189,18 @@ principals…"); after that it's cached for 10 minutes.
 
 ### Admin (UCViz administrators only)
 
-- **Catalog Access** — which catalogs UCViz may scan, default hops, and the
-  table limit before narrowing is required. Changes here last until the next
-  deploy; to change the catalog list for good, re-run the installer (see "For
-  administrators").
+- **Catalog Access** — which catalogs UCViz shows, default hops, and the table
+  limit before narrowing is required. **Save** applies right away for everyone
+  and is kept through restarts, updates and installer re-runs — no reinstall.
+  Leave the list empty to show every catalog the app can see, including
+  catalogs created later. **Access Check** tells you, per catalog, whether the
+  app can list its schemas and see everyone's grants, and what to grant if not.
 - **Connection Test** — checks that the app can read every system table it
   needs. Run this first when something looks empty.
 - **Layer Mapping** — rules that decide which layer a table belongs to (see
   "Reading the results").
 - **Tag Definitions** — which tag keys mean domain, sensitivity or ABAC, and
   which values show in red.
-- **External Sources** — lists external systems registered in Unity Catalog.
-  Registering new ones is disabled because UCViz is read-only.
 
 ## Reading the results
 
@@ -243,9 +246,9 @@ rules.
 Each finding comes with a suggested SQL statement. **Review it before running
 it** — tag names and values must follow your organisation's tag policies.
 
-### Sensitive-data categories
+### Sensitive-column categories
 
-The scan matches column names against these categories: Credential/Secret,
+Table Health's sensitive-column checks match column names against these categories: Credential/Secret,
 Government ID, Financial, Health (PHI), Email, Phone, Date of Birth, Person
 Name, Online Identifier, Postal Address, Geolocation, Demographic. A column is
 **Masked** if a column mask is applied, **Classified** if it has a sensitivity
@@ -263,9 +266,11 @@ tag, otherwise **Unclassified — review**.
 - **Visibility follows the app's identity.** UCViz only shows catalogs,
   schemas, tables and grants the app's service principal can see, and only
   catalogs bound to the workspace where the app runs.
-- **Grant visibility needs MANAGE.** If the service principal doesn't hold
-  MANAGE (or ownership) on a catalog, its Access and grants views only show the
-  app's own grants and the owners.
+- **Grant visibility needs READ METADATA.** Unity Catalog shows everyone's
+  grants only to identities with READ METADATA (or MANAGE, or ownership) on the
+  object. Without it, the Access and grants views show only the app's own
+  grants and the owners. The installer grants READ METADATA on the metastore,
+  which is read-only and covers every catalog.
 - **Group membership.** Principal Access can only fold in a user's groups if
   the app can read group membership from the identity directory; otherwise it
   says so and shows the user's direct access. Groups inside groups (nested
@@ -282,9 +287,10 @@ tag, otherwise **Unclassified — review**.
   a principal with many grants can take up to about 40 seconds.
 - **Changes appear after the cache expires** (about 5 minutes for grants and
   tags).
-- **Admin changes** are saved to the running app's copy of the configuration;
-  redeploying the app restores the version in the code repository. Ask your
-  administrator to keep the repository copy up to date.
+- **Real-time lineage is rate-limited.** Databricks allows about 300
+  real-time lineage calls per hour for the whole account. UCViz uses one or two
+  per table you pick; past the limit it shows system-table lineage only, which
+  can lag by about an hour.
 
 ## Q&A
 
@@ -296,26 +302,27 @@ is shown as text for you to review and run yourself.
 ### Does UCViz read the data inside my tables?
 
 No. It reads metadata only: names, lineage, grants, tags, masks and column
-names and types. The sensitive-data scan looks at column names, never values.
+names and types. The sensitive-column check looks at column names, never values.
 
 ### Why don't I see a catalog, schema or table I know exists?
 
 The most common reasons:
 
-1. The app's service principal has no visibility on it (it needs at least
-   BROWSE, or USE CATALOG / USE SCHEMA, on the catalog).
-2. It isn't in the catalogs UCViz was installed for. Your administrator adds
-   it by re-running the installer with the catalog in the **Catalogs** box.
-3. The catalog isn't bound to the workspace where UCViz runs.
+1. The app's service principal has no visibility on it. The sidebar says so
+   and shows the grant to ask for (READ METADATA on the metastore).
+2. It isn't in the catalog list in **Admin → Catalog Access**. An
+   administrator adds it there and saves — no reinstall.
+3. The catalog isn't bound to the workspace where UCViz runs. The sidebar says
+   so; a catalog owner or metastore admin adds the binding.
 4. It was created in the last few minutes — the catalog and schema lists
-   refresh every 10 minutes.
+   refresh every 10 minutes (immediately after an Admin save).
 
 ### Why is the lineage graph just one node?
 
 Unity Catalog has no recorded lineage for that table in the last 90 days.
 Typical causes: the table was loaded by a tool outside Databricks, created long
 ago and never rewritten, or written in the last hour (try **Step-by-step**,
-which uses the real-time API). Also check **Max Lineage Hops** isn't set to 1
+which checks the real-time API for the table you pick). Also check **Max Lineage Hops** isn't set to 1
 and that **Upstream only** isn't hiding consumers you expected.
 
 ### Why does a Bronze schema show tables with no arrows?
@@ -345,10 +352,12 @@ shows as Unknown. Ask your UCViz administrator to add a rule.
 
 ### Why does the Access tab only show owners and the app itself?
 
-The app's service principal needs **MANAGE** (or ownership) on the catalog to
-see other principals' grants — Unity Catalog hides grants from identities that
-can't manage the object. Ask your administrator to grant MANAGE on the catalog
-to the app.
+The app's service principal needs **READ METADATA** (or MANAGE, or ownership)
+to see other principals' grants — Unity Catalog hides grants from everyone
+else. Ask a metastore admin to run
+`` GRANT READ METADATA ON METASTORE TO `<app-sp-application-id>` ``. It's
+read-only and covers every catalog. **Admin → Catalog Access → Access Check**
+shows whether a catalog's grants are fully visible.
 
 ### What's the difference between Direct, Schema and Catalog under "Access Via"?
 
@@ -380,7 +389,7 @@ A broad principal — `account users`, `users` or `public` — holds more than a
 USE privilege on that table, which usually means everyone in the account can
 read it. Check whether that's intended.
 
-### Is a "Sensitive Data" finding confirmed PII?
+### Is an "Unclassified sensitive data" finding confirmed PII?
 
 No. It means the column **name** looks like a sensitive category. Review it,
 then classify and mask it if it really is sensitive.
@@ -415,12 +424,12 @@ Admin opens only for members of the groups listed in the app's configuration
 
 ### How do I add or remove a catalog?
 
-Open the `install/UCViz_Installer` notebook in the UCViz Git folder, change the
-**Catalogs** box (`all`, or a comma-separated list such as
-`sales_gold, sales_silver, finance_gold`) and click **Run all**. The same app is
-updated and the URL doesn't change. Removing a catalog hides it from UCViz but
-doesn't revoke the grants already given to the app; the catalog owner can
-revoke them (see "For administrators").
+In the app: **Admin → Catalog Access**, pick the catalogs and click **Save
+catalog settings**. It applies right away and stays through restarts and
+updates — no reinstall. An empty list shows every catalog the app can see, so
+new catalogs appear on their own. With the recommended READ METADATA grant the
+app can already read every catalog; if it can't, **Access Check** says what to
+grant.
 
 ### How do I give more people access to UCViz?
 
@@ -465,29 +474,32 @@ in the repository):
 
 | Box | What to enter |
 |---|---|
-| Catalogs | `all` (default) = every catalog you can see, or a comma-separated list. In production a list is usually better: the app gets read access, and MANAGE if enabled, on each covered catalog. |
+| Catalogs | What the app shows at first: `all` (default) = every catalog the app can see, including ones created later, or a comma-separated list. Change it later in **Admin → Catalog Access** without reinstalling. |
 | Admin group | Optional. Group allowed into the Admin page; it also gets Can Manage on the app. Empty = workspace `admins`, `metastore_admins` and `account admins` only. |
 | Users | Who may use the app (Can Use): a group, or comma-separated user emails. |
 | SQL warehouse | Name or ID; empty = a running serverless warehouse. |
 | App name | Default `ucviz`. |
-| Grant MANAGE | `yes` so the app can see everyone's grants (needs security sign-off). |
-| Make app SP workspace admin | `yes` so Principal Access can read group memberships. |
+| App access | `read_metadata` (recommended): one `READ METADATA ON METASTORE` grant — read-only, no data access, covers every current and future catalog. `per_catalog`: BROWSE + USE per listed catalog (the app can't see other people's grants). `per_catalog_manage`: the older setup with MANAGE per catalog. |
+| Make app SP workspace admin | `no` (default). `yes` lets Principal Access follow users' group memberships; without it, it shows users' direct grants. |
+| Reset saved Admin settings | `no` (default) keeps what admins saved in the app. `yes` replaces it with the Catalogs box and the repo defaults. |
 | Action | `install` (also updates) or `uninstall`. |
 | Create demo data | `yes` only on a test workspace. |
-| Queries run as | `app` (default): everything runs as the app's service principal, so every user sees the same full picture. `viewer`: on-behalf-of-user, so grant, tag and table queries run as the signed-in user and show only what they can see; set Grant MANAGE to `no`. Real-time lineage and group lookups still use the service principal. |
+| Queries run as | `app` (default): everything runs as the app's service principal, so every user sees the same full picture. `viewer`: on-behalf-of-user, so grant, tag and table queries run as the signed-in user and show only what they can see; set App access to `per_catalog`. Real-time lineage and group lookups still use the service principal. |
 
 4. Click **Run all**. The summary at the bottom shows the app URL, what was
-   done, and the exact SQL for any grant your account couldn't make (usually
-   the `system.access` ones, which need an account or metastore admin).
+   done, and the exact SQL for any grant your account couldn't make (READ
+   METADATA and the `system.access` grants need a metastore admin).
 
-**Update:** Git folder → **Pull**, then **Run all** again. **Change catalogs:**
-edit the Catalogs box, **Run all**. **Remove:** Action = `uninstall`, **Run all**.
-Removing a catalog from the list doesn't revoke the app's grants on it; to do
-that, the catalog owner runs:
+**Update:** Git folder → **Pull**, then **Run all** again — settings saved in
+the Admin page are kept. **Change catalogs:** in the app, **Admin → Catalog
+Access**. **Remove:** Action = `uninstall`, **Run all**.
+
+**Moving from MANAGE to READ METADATA** (installs before Dec 2026): run the
+installer with App access = `read_metadata`, confirm **Admin → Access Check**,
+then the catalog owner (or a metastore admin) revokes the old grants:
 
 ```sql
 REVOKE MANAGE ON CATALOG <catalog> FROM `<app-sp-application-id>`;
-REVOKE BROWSE, USE CATALOG, USE SCHEMA ON CATALOG <catalog> FROM `<app-sp-application-id>`;
 ```
 
 ### What the app needs
@@ -500,15 +512,19 @@ GRANT USE SCHEMA  ON SCHEMA  system.access TO `<app-sp-application-id>`;
 GRANT SELECT ON TABLE system.access.table_lineage  TO `<app-sp-application-id>`;
 GRANT SELECT ON TABLE system.access.column_lineage TO `<app-sp-application-id>`;
 GRANT USE SCHEMA  ON SCHEMA  system.information_schema TO `<app-sp-application-id>`;
--- for every catalog UCViz should cover:
-GRANT BROWSE, USE CATALOG, USE SCHEMA ON CATALOG <catalog> TO `<app-sp-application-id>`;
-GRANT MANAGE ON CATALOG <catalog> TO `<app-sp-application-id>`;
+-- metadata for every current and future catalog (read-only, no data access):
+GRANT READ METADATA ON METASTORE TO `<app-sp-application-id>`;
 ```
 
-- `system.access` grants must be made by an account or metastore admin.
-- **MANAGE** lets the app see everyone's grants. It also allows granting and
-  revoking; UCViz never does either, but restrict who can modify or redeploy
-  the app.
+- These grants must be made by a metastore admin (or account admin).
+- **READ METADATA** lets the app see everyone's grants, owners, tags, row
+  filters, column masks and ABAC policies, without being able to change
+  anything or read table data. It is not part of ALL PRIVILEGES and must be
+  granted explicitly. Databricks recommends it only for trusted principals, so
+  grant **Can Use** on the app only to people who should see who has access
+  to what.
+- The app saves Admin settings to `/Workspace/Shared/<app>_settings/` (the
+  installer gives the app's service principal Can Manage on that folder).
 - Bind a SQL warehouse to the app as the resource `sql-warehouse-id`.
 - Keep the app's **user authorization** with the `sql` scope enabled — the
   Admin page uses it to check the signed-in user's groups.
@@ -521,24 +537,27 @@ GRANT MANAGE ON CATALOG <catalog> TO `<app-sp-application-id>`;
 
 | Key | Purpose |
 |---|---|
-| `catalogs` | Catalogs UCViz may scan. Empty = every catalog the app can see (what the installer writes for `all`). |
+| `catalogs` | Catalogs UCViz shows. Empty = every catalog the app can see. Set from **Admin → Catalog Access**. |
 | `admin_groups` | Groups allowed into the Admin page. |
 | `query_identity` | `app` (default: the service principal runs all queries) or `viewer` (on-behalf-of-user: SQL runs as the signed-in user; set by the installer's *Queries run as* box). |
 | `max_hops` | Default lineage depth. |
 | `max_graph_tables` | Table count above which a whole-scope pick must be narrowed. |
 | `layer_rules` | Name substring → layer. |
 | `tag_roles`, `high_sensitivity_values` | Tag key roles and red values. |
-| `enable_external_source_writes` | Keep `false` for a read-only install. |
+| `settings_path` | Workspace file with the Admin page's saved settings (set by the installer). Its values override this file for `catalogs`, `max_hops`, `max_graph_tables`, `layer_rules`, `tag_roles` and `high_sensitivity_values`. |
 
 ### Troubleshooting checklist
 
 1. **Admin → Connection Test** — every line should be Granted.
-2. Empty pickers → check the `catalogs` list, the app's BROWSE/USE grants, and
-   workspace-catalog bindings.
-3. Access tab shows only owners → grant MANAGE on the catalog.
-4. "System lineage table could not be read" → grant SELECT on
+2. Empty pickers → read the message in the sidebar; **Admin → Access Check**
+   shows per catalog whether the app can read it (missing READ METADATA, or the
+   catalog isn't bound to this workspace).
+3. Access tab shows only owners → grant READ METADATA on the metastore.
+4. Admin page says settings can't be saved → re-run the installer (it creates
+   the settings folder and gives the app access).
+5. "System lineage table could not be read" → grant SELECT on
    `system.access.table_lineage`.
-5. Admin page refuses an admin → check `admin_groups` and that user
+6. Admin page refuses an admin → check `admin_groups` and that user
    authorization (`sql` scope) is enabled on the app.
 
 ## Glossary
@@ -552,7 +571,8 @@ GRANT MANAGE ON CATALOG <catalog> TO `<app-sp-application-id>`;
 | **Hop** | One step in lineage, from a table to a direct parent or child. |
 | **Principal** | Anyone who can be granted access: a user, a group, or a service principal. |
 | **Service principal** | A non-human identity used by applications and jobs. |
-| **Grant / Privilege** | A permission such as SELECT, USE CATALOG, USE SCHEMA, MODIFY, MANAGE. |
+| **Grant / Privilege** | A permission such as SELECT, USE CATALOG, USE SCHEMA, MODIFY, MANAGE, READ METADATA. |
+| **READ METADATA** | A read-only privilege to see an object's full metadata (grants, owners, masks, filters, policies) without reading its data. Granted on the metastore, it covers every catalog. |
 | **Owner** | The principal that owns an object and has full control of it. |
 | **Inherited access** | A privilege granted on a catalog or schema that applies to everything inside it. |
 | **Tag** | A key/value label on a table or column, e.g. `classification = restricted`. |

@@ -239,6 +239,16 @@ def current_user() -> dict:
 
 # --------------------------------------------------------------------------- #
 # App config
+#
+# Two layers:
+#   * ``config/app_config.yaml`` — deploy-time defaults, written by the
+#     installer into the deployed source (query identity, admin groups, where
+#     the settings file lives). Read-only at runtime.
+#   * the **settings file** (``settings_path``, a workspace file outside the
+#     deployed source, e.g. /Workspace/Shared/ucviz_settings/ucviz.yaml) —
+#     everything an admin changes in the Admin page. The app service principal
+#     reads and writes it, so edits survive restarts, redeploys and installer
+#     re-runs (the installer never overwrites it).
 # --------------------------------------------------------------------------- #
 _DEFAULT_CONFIG = {
     "catalogs": [],
@@ -249,19 +259,79 @@ _DEFAULT_CONFIG = {
     "tag_roles": {"domain": [], "sensitivity": [], "abac": []},
     "high_sensitivity_values": [],
     "admin_groups": ["account admins"],
-    "enable_external_source_writes": False,
+    "settings_path": "",
 }
+
+# Keys the Admin page may change at runtime (stored in the settings file).
+RUNTIME_KEYS = ("catalogs", "max_hops", "max_graph_tables", "layer_rules",
+                "tag_roles", "high_sensitivity_values")
+
+_SETTINGS_TTL = 30  # seconds; a save invalidates immediately
+_settings_cache: dict = {"at": 0.0, "path": None, "data": None, "error": None}
+_settings_lock = threading.Lock()
+
+
+def _load_base(path: str = CONFIG_PATH) -> dict:
+    try:
+        with open(path, "r") as f:
+            return yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        return {}
+
+
+def _read_settings(settings_path: str) -> tuple[dict, str | None]:
+    """Read the runtime settings file as the app SP. ``({}, error)`` on failure.
+
+    A missing file is not an error (nothing saved yet).
+    """
+    import time
+
+    with _settings_lock:
+        c = _settings_cache
+        if (c["path"] == settings_path and c["data"] is not None
+                and time.time() - c["at"] < _SETTINGS_TTL):
+            return c["data"], c["error"]
+    data, error = {}, None
+    try:
+        from databricks.sdk import WorkspaceClient
+        from databricks.sdk.errors import NotFound
+
+        try:
+            raw = WorkspaceClient().workspace.download(settings_path).read()
+            data = yaml.safe_load(raw) or {}
+        except NotFound:
+            data = {}
+    except Exception as exc:  # noqa: BLE001 — surfaced to the Admin page
+        error = (f"Could not read the settings file {settings_path}: "
+                 f"{str(exc).splitlines()[0][:200]}")
+    data = {k: v for k, v in (data or {}).items()
+            if k in RUNTIME_KEYS and v is not None}
+    with _settings_lock:
+        _settings_cache.update(at=time.time(), path=settings_path,
+                               data=data, error=error)
+    return data, error
+
+
+def settings_status() -> dict:
+    """Where runtime settings live and whether they can be read."""
+    base = _load_base()
+    path = str(base.get("settings_path") or "")
+    if not path:
+        return {"path": "", "ok": False,
+                "message": "No settings file is configured (installed with an "
+                           "older installer). Re-run the installer notebook "
+                           "to enable saving settings from this page."}
+    _, error = _read_settings(path)
+    return {"path": path, "ok": error is None, "message": error or ""}
 
 
 def load_config(path: str = CONFIG_PATH) -> dict:
-    """Load the app config YAML, filling defaults for any missing keys."""
+    """Deploy-time defaults overlaid with the admin-saved runtime settings."""
     cfg = dict(_DEFAULT_CONFIG)
-    try:
-        with open(path, "r") as f:
-            loaded = yaml.safe_load(f) or {}
-        cfg.update({k: v for k, v in loaded.items() if v is not None})
-    except FileNotFoundError:
-        pass
+    cfg.update({k: v for k, v in _load_base(path).items() if v is not None})
+    if cfg.get("settings_path"):
+        saved, _ = _read_settings(str(cfg["settings_path"]))
+        cfg.update(saved)
     # Ensure tag_roles always has the three expected buckets.
     roles = dict(_DEFAULT_CONFIG["tag_roles"])
     roles.update(cfg.get("tag_roles") or {})
@@ -269,18 +339,51 @@ def load_config(path: str = CONFIG_PATH) -> dict:
     return cfg
 
 
-def save_config(cfg: dict, path: str = CONFIG_PATH) -> bool:
-    """Best-effort write of the config YAML. Returns False if not writable.
+def _write_workspace_file(w, path: str, data: bytes) -> None:
+    """Create or overwrite a workspace *file* (not a notebook).
 
-    Databricks Apps may serve source files read-only; callers should fall back
-    to session state and offer the YAML as a download when this returns False.
+    Uses the REST import endpoint with ``format=AUTO`` directly, so it works on
+    any databricks-sdk version (``ImportFormat.RAW`` is missing on older ones).
+    AUTO keeps a ``.yaml`` path as a plain file.
     """
+    import base64
+
+    w.api_client.do("POST", "/api/2.0/workspace/import", body={
+        "path": path, "format": "AUTO", "overwrite": True,
+        "content": base64.b64encode(data).decode()})
+
+
+def save_config(cfg: dict) -> tuple[bool, str]:
+    """Persist the runtime keys of ``cfg`` to the settings file (as the SP).
+
+    Returns ``(ok, message)``. Only :data:`RUNTIME_KEYS` are written; deploy
+    settings (query identity, admin groups) stay with the installer.
+    """
+    import time
+
+    path = str(_load_base().get("settings_path") or "")
+    if not path:
+        return False, settings_status()["message"]
+    payload = {k: cfg.get(k) for k in RUNTIME_KEYS}
+    body = ("# UCViz runtime settings — written by the app's Admin page.\n"
+            "# Safe to edit by hand; the installer never overwrites this file.\n"
+            + yaml.safe_dump(payload, sort_keys=False,
+                             default_flow_style=False))
     try:
-        with open(path, "w") as f:
-            yaml.safe_dump(cfg, f, sort_keys=False, default_flow_style=False)
-        return True
-    except OSError:
-        return False
+        from databricks.sdk import WorkspaceClient
+
+        w = WorkspaceClient()
+        w.workspace.mkdirs(path.rsplit("/", 1)[0])
+        _write_workspace_file(w, path, body.encode())
+    except Exception as exc:  # noqa: BLE001
+        return False, (f"Could not save to {path}: "
+                       f"{str(exc).splitlines()[0][:200]}. The app's service "
+                       "principal needs Can Manage on that folder — re-run the "
+                       "installer to grant it.")
+    with _settings_lock:
+        _settings_cache.update(at=time.time(), path=path, data=payload,
+                               error=None)
+    return True, f"Saved to {path}."
 
 
 @lru_cache(maxsize=1)
@@ -289,5 +392,5 @@ def query_identity() -> str:
 
     Read once per process — it's a deploy-time choice, not a per-session one.
     """
-    value = str(load_config().get("query_identity") or "app").lower()
+    value = str(_load_base().get("query_identity") or "app").lower()
     return "app" if value in ("app", "sp", "service_principal") else "viewer"

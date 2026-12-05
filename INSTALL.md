@@ -6,8 +6,9 @@ in the in-app **Help → User Guide** (source: `docs/USER_GUIDE.md`).
 
 ## Quick install — from a notebook, no CLI (about 15 minutes)
 
-**You need:** to be a **workspace admin**, and the names of the catalogs UCViz
-should cover. Section 0 below explains every prerequisite in detail.
+**You need:** to be a **workspace admin**, and a **metastore admin** to run
+one read-only grant (the installer prints it if you aren't one). Section 0
+below explains every prerequisite in detail.
 
 1. **Import the code.** In the workspace: **Workspace → Create → Git folder**
    → *Git repository URL* `https://github.com/martinezpedro/ucviz` → **Create
@@ -16,10 +17,10 @@ should cover. Section 0 below explains every prerequisite in detail.
    and attach **Serverless** compute (or any Unity Catalog compute).
 3. **Fill in the boxes** at the top of the notebook (click **Run all** once if
    they don't show yet):
-   - **Catalogs** — `all` (the default) covers every catalog you can see;
-     or list them, e.g. `bronze_cat, silver_cat, gold_cat`. In production a
-     list is usually better, because the app gets read access (and `MANAGE`)
-     on every catalog it covers
+   - **Catalogs** — what the app shows at first: `all` (the default) shows
+     every catalog the app can see, including catalogs created later; or list
+     them, e.g. `bronze_cat, silver_cat, gold_cat`. You can change this later
+     in the app (**Admin → Catalog Access**) without reinstalling
    - **Admin group** — who can open UCViz's Admin page
    - **Users** — who can use the app: a group, or one or more user emails
      (comma-separated)
@@ -30,27 +31,29 @@ should cover. Section 0 below explains every prerequisite in detail.
    - **Queries run as** — `app` (default): the app's service principal reads
      everything, so all users see the same full picture. `viewer`
      (on-behalf-of-user): each user sees only what their own permissions
-     allow, and the service principal doesn't need `MANAGE` (set *Grant
-     MANAGE* to `no`)
+     allow (set *App access* to `per_catalog`)
    - leave the rest as they are
 4. **Click Run all.** It creates the app, binds the warehouse, writes the
-   configuration, grants the app read access, makes its service principal a
-   workspace admin, deploys, and sets who can use it. First run: 5–10 minutes.
+   configuration and the Admin settings file, grants the app read-only
+   metadata access (`READ METADATA` on the metastore), deploys, and sets who
+   can use it. First run: 5–10 minutes.
 5. **Read the summary** at the bottom: the app URL, what was done, and — if
-   your account couldn't make some grants (usually the two `system.access`
-   ones, which need an account or metastore admin) — the exact SQL to send to
+   your account couldn't make some grants (READ METADATA and the
+   `system.access` grants need a metastore admin) — the exact SQL to send to
    that person. Once they've run it, open the app.
 
 **Check it works:** open the app → **Settings → Admin → Connection Test** —
 every line should say **Granted**.
 
 **Update later:** in the Git folder click **Pull** (top right), then open the
-installer and **Run all** again. **Remove:** set *Action* to `uninstall` and
-**Run all**.
+installer and **Run all** again. Settings saved in the app's Admin page
+(catalogs, limits, layer rules, tag roles) are kept. **Remove:** set *Action*
+to `uninstall` and **Run all**.
 
 Before running it, agree with your security team that the app's service
-principal may hold `MANAGE` on the covered catalogs and be a workspace admin
-(see 0.4). Either can be switched off in the installer boxes.
+principal may hold `READ METADATA` on the metastore (see 0.4): read-only, no
+data access, and it can't change anything. Making the service principal a
+workspace admin is optional and off by default.
 
 ---
 
@@ -80,10 +83,9 @@ Some steps need elevated rights. Line these people up first:
 
 | Who | Needed for |
 |---|---|
-| **Workspace admin** | Creating the app, adding its service principal to the workspace `admins` group (step 6), setting app permissions (step 8). |
-| **Account admin or metastore admin** | Granting the app read access to `system.access` (step 5.1). |
-| **Owner of each catalog** UCViz should cover (or a metastore admin) | Granting the app `BROWSE`/`USE`/`MANAGE` on those catalogs (step 5.2). |
-| **Your security team** | Signing off that the app's service principal holds `MANAGE` on the covered catalogs and is a workspace admin (see 0.4). |
+| **Workspace admin** | Creating the app, setting app permissions (step 8), and optionally adding its service principal to the workspace `admins` group (step 6). |
+| **Metastore admin** (or account admin) | Granting the app read access to `system.access` and `READ METADATA` on the metastore (step 5). |
+| **Your security team** | Signing off that the app's service principal holds `READ METADATA` on the metastore, and (optional) is a workspace admin (see 0.4). |
 
 ### 0.3 On your computer
 
@@ -100,20 +102,22 @@ is deployed.
 1. **App name.** This guide uses `ucviz`. The app URL becomes
    `https://ucviz-<workspace-id>.<region>.azuredatabricksapps.com` (Azure) or
    similar on other clouds.
-2. **Which catalogs UCViz should cover** (for example your bronze, silver and
-   gold catalogs). UCViz only shows what you grant it.
+2. **Which catalogs UCViz should show** (for example your bronze, silver and
+   gold catalogs), or all of them. Admins can change this later in the app.
 3. **Who may use the app.** Pick or create one group (for example
    `ucviz-users`). Everyone in it sees who-has-access-to-what for the covered
    catalogs, so keep it to people who should see that.
 4. **Who administers UCViz** (can open the Admin page). Pick a group, for
    example `ucviz-admins`.
 5. **Security sign-off** on the app's service principal holding:
-   - `MANAGE` on each covered catalog — needed to *see* other principals'
-     grants. It also allows granting/revoking; UCViz never does either (it's
-     read-only), but the identity could.
-   - **Workspace admin** — needed to read users' group memberships (Principal
-     Access → "Include access through group membership"). Without it the app
-     still works but shows users' direct access only.
+   - `READ METADATA` on the metastore — needed to *see* other principals'
+     grants, owners, tags, masks and policies in every catalog, including ones
+     created later. It is read-only: no data access, no grant/revoke, no
+     changes. (The older setup used `MANAGE` per catalog, which can also grant,
+     revoke and drop; it's no longer needed.)
+   - **Workspace admin** (optional) — needed to read users' group memberships
+     (Principal Access → "Include access through group membership"). Without
+     it the app still works but shows users' direct access only.
 
 ---
 
@@ -217,7 +221,7 @@ Note `service_principal_client_id` (a UUID) — referred to below as
 Run these in a SQL editor (or notebook) attached to any SQL warehouse. Always
 quote the application ID with backticks.
 
-### 5.1 System tables — account admin or metastore admin
+### 5.1 System tables — metastore admin (or account admin)
 
 ```sql
 GRANT USE CATALOG ON CATALOG system TO `<app-sp>`;
@@ -227,21 +231,20 @@ GRANT SELECT ON TABLE system.access.column_lineage TO `<app-sp>`;
 GRANT USE SCHEMA  ON SCHEMA  system.information_schema TO `<app-sp>`;
 ```
 
-### 5.2 Each covered catalog — catalog owner or metastore admin
-
-Repeat for every catalog listed in `catalogs` (step 2):
+### 5.2 Metadata for every catalog — metastore admin
 
 ```sql
-GRANT BROWSE, USE CATALOG, USE SCHEMA ON CATALOG <catalog> TO `<app-sp>`;
-GRANT MANAGE ON CATALOG <catalog> TO `<app-sp>`;
+GRANT READ METADATA ON METASTORE TO `<app-sp>`;
 ```
 
-- `BROWSE` lets the app read metadata (names, columns, tags, lineage) without
-  reading data. UCViz never reads table contents.
-- `MANAGE` is what lets the app see **other principals' grants**. Without it
-  the Access tab, Catalog & Schema Grants and Principal Access show only the
-  app's own grants and the owners. Grant it at **catalog** level — granting it
-  on a schema hides the catalog-level grants.
+- One grant covers every current and future catalog: names, columns, tags,
+  owners, **everyone's grants**, row filters, column masks and ABAC policies.
+  No `USE CATALOG` / `USE SCHEMA` needed. UCViz never reads table contents.
+- It is read-only: it can't grant, revoke, drop or change anything, and it
+  gives no access to data.
+- If you'd rather limit the app to some catalogs, grant
+  `READ METADATA ON CATALOG <catalog>` per catalog instead (new catalogs then
+  need their own grant).
 
 ### 5.3 Workspace-catalog bindings (only if you use them)
 
@@ -251,8 +254,8 @@ enough) to the workspace that hosts the app: Catalog Explorer → catalog →
 
 ## 6. Make the app's service principal a workspace admin
 
-Needed so Principal Access can read users' group memberships (decision 0.4.5).
-As a workspace admin:
+Optional. Needed only so Principal Access can read users' group memberships
+(decision 0.4.5). As a workspace admin:
 
 1. **Settings → Identity and access → Groups → `admins`**.
 2. **Add members** → search for the app's `service_principal_name`
@@ -318,7 +321,8 @@ grants of their own — the app reads metadata as its service principal.
    The **Lineage** tab should trace back to Silver and Bronze, with a
    "Catalogs in this lineage" legend when the layers are in different catalogs.
 4. **Access** tab: you should see grants for groups other than the app itself.
-   If you only see owners and the app, `MANAGE` (step 5.2) is missing.
+   If you only see owners and the app, `READ METADATA` (step 5.2) is missing.
+   **Settings → Admin → Catalog Access → Access Check** shows it per catalog.
 5. **Explore → Principal Access** → pick a user → with "Include access through
    group membership" ticked you should see "Including groups: …". If it says
    memberships can't be read, step 6 is missing.
@@ -327,13 +331,16 @@ grants of their own — the app reads metadata as its service principal.
 ## 10. Updating, rolling back, removing
 
 - **Update:** `git pull`, re-run both commands in step 7. Users keep their URL.
-- **Config change:** edit `config/app_config.yaml` in the repo, then step 7.
-  (Edits made in the Admin page only last until the next deploy.)
+- **Config change:** catalogs, limits, layer rules and tag roles are changed in
+  the app (**Settings → Admin**) and saved to the settings file — see
+  "Admin settings file" below. Deploy-time keys (`admin_groups`,
+  `query_identity`) are edited in `config/app_config.yaml`, then step 7.
 - **Roll back:** check out the previous commit and re-run step 7, or redeploy
   an earlier deployment from **Apps → ucviz → Deployments**.
 - **Stop / remove:** `databricks apps stop ucviz -p ucviz` /
-  `databricks apps delete ucviz -p ucviz`. Then revoke the grants from step 5
-  and remove the service principal from `admins`.
+  `databricks apps delete ucviz -p ucviz`. Then revoke the grants from step 5,
+  remove the service principal from `admins` if you added it, and delete the
+  settings folder.
 
 ---
 
@@ -343,10 +350,12 @@ grants of their own — the app reads metadata as its service principal.
 |---|---|---|
 | Deploy fails: "DATABRICKS_WAREHOUSE_ID is not set" | The warehouse resource isn't named `sql-warehouse-id` | Step 4 — rename the resource key. |
 | App shows "App Not Available" | App is stopped or still starting | `databricks apps start ucviz -p ucviz`; check `databricks apps logs ucviz -p ucviz`. |
-| Catalog dropdown is empty | No visibility, or `catalogs` lists names the app can't see | Step 5.2 grants; check spelling in `config/app_config.yaml`; step 5.3 bindings. |
+| Catalog dropdown is empty | No visibility, or the catalog list names catalogs the app can't see | Step 5.2 grant; **Admin → Catalog Access**; step 5.3 bindings. |
+| A catalog lists no schemas | The app can't read it, or it isn't bound to this workspace | The sidebar message says which; **Admin → Access Check**. |
+| Admin page: "Could not save" | Settings folder missing or the app SP has no Can Manage on it | Re-run the installer, or see "Admin settings file". |
 | Connection Test: `system.access.*` not granted | Step 5.1 not done | Ask an account/metastore admin to run 5.1. |
 | Lineage shows a warning that the system table couldn't be read | Same as above | Step 5.1. |
-| Access tab only shows owners + the app | No `MANAGE` | Step 5.2 (`MANAGE` on the catalog). |
+| Access tab only shows owners + the app | No `READ METADATA` | Step 5.2. |
 | Principal Access: "No group memberships could be read" | SP isn't a workspace admin | Step 6. |
 | Admin page: "You are not a UCViz administrator" | Your group isn't in `admin_groups`, or the app lost its `sql` user scope | Step 2 (`admin_groups`), step 4 (user authorization `sql`), redeploy. |
 | Sidebar shows plain file names instead of Explore / Settings / Help | A `pages/` folder exists in the uploaded source | Page files must live in `views/`; delete any `pages/` folder from the workspace copy and redeploy. |
@@ -361,7 +370,7 @@ Logs: `databricks apps logs ucviz -p ucviz` (add `--tail-lines 200` for more).
 
 | Key | Default | Purpose |
 |---|---|---|
-| `catalogs` | `[]` | Catalogs UCViz may show. Empty = all the SP can see. |
+| `catalogs` | `[]` | Catalogs UCViz shows. Empty = all the SP can see. Set in the Admin page. |
 | `admin_groups` | `account admins`, `metastore_admins`, `admins` | Groups allowed into the Admin page. |
 | `query_identity` | `app` | `app` = the service principal runs all queries. `viewer` = queries run as the signed-in user (each user then needs their own grants). |
 | `max_hops` | `5` | Default lineage depth (1–10 in the sidebar). |
@@ -369,7 +378,21 @@ Logs: `databricks apps logs ucviz -p ucviz` (add `--tail-lines 200` for more).
 | `layer_rules` | bronze/silver/gold/… | Name substring → layer, first match wins. |
 | `tag_roles` | domain / sensitivity / abac keys | Which tag keys color as which role. |
 | `high_sensitivity_values` | `pii, high, restricted, …` | Tag values shown in red. |
-| `enable_external_source_writes` | `false` | Keep `false` — UCViz is read-only. |
+| `settings_path` | `""` | Workspace file for Admin-page settings (the Quick install sets `/Workspace/Shared/<app>_settings/settings.yaml`). Empty = Admin saves are off. |
+
+### Admin settings file
+
+The Admin page saves `catalogs`, `max_hops`, `max_graph_tables`,
+`layer_rules`, `tag_roles` and `high_sensitivity_values` to the file in
+`settings_path`, as the app's service principal. Values there override
+`config/app_config.yaml`. The file lives outside the deployed source, so it
+survives restarts, redeploys and installer re-runs (the installer only writes
+it on the first install, or when *reset_settings* = `yes`).
+
+For a manual install: create the folder (for example
+`/Workspace/Shared/ucviz_settings`), give the app's service principal **Can
+Manage** on it (folder → Share), and set `settings_path` to
+`/Workspace/Shared/ucviz_settings/settings.yaml` before step 7.
 
 ## What gets installed
 

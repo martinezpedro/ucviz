@@ -67,11 +67,13 @@ LAYER_COLORS = {
 }
 _DARK_TEXT_LAYERS = {"SILVER", "GOLD", "CONSUMER"}
 
-STATUS_COLORS = {"granted": "#00a972", "missing": "#ff3621", "unexpected": "#ffab00"}
+STATUS_COLORS = {"granted": "#00a972", "missing": "#ff3621", "unexpected": "#ffab00",
+                 "partial": "#ffab00"}
 STATUS_ICONS = {
     "granted": "check-circle",
     "missing": "x-circle",
     "unexpected": "alert-triangle",
+    "partial": "alert-triangle",
 }
 
 # Tag pill colors by role (spec).
@@ -324,7 +326,7 @@ def status_cell(status: str) -> str:
     color = STATUS_COLORS.get(status, MUTED)
     ic = icon(STATUS_ICONS.get(status, "alert-triangle"), size=15, color=color)
     label = {"granted": "Granted", "missing": "No Grants",
-             "unexpected": "Unexpected"}.get(status, status)
+             "unexpected": "Unexpected", "partial": "Partial"}.get(status, status)
     return (
         f'<span style="display:inline-flex;align-items:center;gap:6px;'
         f'color:{color};font-weight:600;">{ic}{label}</span>'

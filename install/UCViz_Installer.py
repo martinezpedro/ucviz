@@ -9,23 +9,24 @@
 # MAGIC 2. Click **Run all**.
 # MAGIC 3. Read the summary at the bottom: the app URL, what was done, and — if anything needs someone with more rights — the exact SQL to send them.
 # MAGIC
-# MAGIC Re-run this notebook any time to **update** the app after pulling a new version of the Git folder (top right: *Pull*). Set **action** to `uninstall` to remove it.
+# MAGIC Re-run this notebook any time to **update** the app after pulling a new version of the Git folder (top right: *Pull*). Settings changed in the app's **Admin** page (catalogs, layer rules, tag roles, limits) are kept on re-run. Set **action** to `uninstall` to remove it.
 # MAGIC
-# MAGIC **Who should run it:** a **workspace admin**. The two system-table grants also need an **account or metastore admin**; if you aren't one, the summary lists the SQL to send to one. Catalog grants need the **catalog owner** (or a metastore admin).
+# MAGIC **Who should run it:** a **workspace admin**. The metadata and system-table grants need a **metastore admin** (or account admin); if you aren't one, the summary lists the exact SQL to send to one.
 # MAGIC
 # MAGIC **Compute:** any Unity Catalog compute — **Serverless** is easiest.
 # MAGIC
 # MAGIC | Box | What to enter |
 # MAGIC |---|---|
-# MAGIC | `catalogs` | `all` (default) = every catalog you can see, or a comma-separated list, e.g. `bronze_cat, silver_cat, gold_cat`. On a production metastore a list is usually better: the app's service principal gets read (and, with `grant_manage`, MANAGE) on each covered catalog |
+# MAGIC | `catalogs` | Catalogs the app shows at first: `all` (default) = every catalog the app can see, including ones created later, or a comma-separated list, e.g. `bronze_cat, silver_cat, gold_cat`. After install, change this in the app (**Admin → Catalog Access**) — no reinstall needed |
 # MAGIC | `admin_group` | Group whose members can open UCViz's Admin page |
 # MAGIC | `users_group` | Who may use the app (gets *Can Use*): a group name, or comma-separated user emails, e.g. `jane@company.com, ucviz-users` |
 # MAGIC | `warehouse` | SQL warehouse **name or ID**. Leave empty to use the first serverless warehouse |
 # MAGIC | `app_name` | Name of the app (default `ucviz`) |
-# MAGIC | `grant_manage` | `yes` = grant MANAGE on the catalogs so the app can see everyone's grants (recommended; needs security sign-off) |
-# MAGIC | `make_sp_workspace_admin` | `yes` = add the app's service principal to the workspace `admins` group so it can read users' group memberships |
+# MAGIC | `app_access` | How the app's service principal reads metadata. `read_metadata` (recommended) = one `READ METADATA ON METASTORE` grant: read-only, no data access, covers every current and future catalog. `per_catalog` = BROWSE + USE on each listed catalog (the app then can't see other people's grants). `per_catalog_manage` = the older setup, adds MANAGE on each catalog |
+# MAGIC | `make_sp_workspace_admin` | `no` (default). `yes` = add the app's service principal to the workspace `admins` group so Principal Access can follow users' group memberships. Without it, Principal Access shows users' direct grants only |
+# MAGIC | `reset_settings` | `no` (default) keeps what admins saved in the app. `yes` replaces it with the boxes above (catalogs) and the repo defaults |
 # MAGIC | `action` | `install` (also updates) or `uninstall` |
-# MAGIC | `query_identity` | `app` (default) = every query runs as the app's service principal, so all users see the same full picture. `viewer` = on-behalf-of-user: grant, tag and table queries run as the signed-in user and show only what they can see (set `grant_manage` to `no`). The real-time lineage API and group lookups still use the service principal |
+# MAGIC | `query_identity` | `app` (default) = every query runs as the app's service principal, so all users see the same full picture. `viewer` = on-behalf-of-user: grant, tag and table queries run as the signed-in user and show only what they can see (set `app_access` to `per_catalog`). The real-time lineage API and group lookups still use the service principal |
 # MAGIC | `create_demo_data` | `yes` = also build a small synthetic bronze → silver → gold demo (catalogs `ucviz_demo_bronze/_silver/_gold`) with lineage, tags and grants, and add it to the covered catalogs. Handy for a test or Free Edition workspace. With `uninstall`, `yes` also removes it. |
 
 # COMMAND ----------
@@ -43,11 +44,12 @@ dbutils.widgets.text("admin_group", "", "2. Admin group")
 dbutils.widgets.text("users_group", "", "3. Users: group or emails (Can Use)")
 dbutils.widgets.text("warehouse", "", "4. SQL warehouse name or ID")
 dbutils.widgets.text("app_name", "ucviz", "5. App name")
-dbutils.widgets.dropdown("grant_manage", "yes", ["yes", "no"], "6. Grant MANAGE on catalogs")
-dbutils.widgets.dropdown("make_sp_workspace_admin", "yes", ["yes", "no"], "7. Make app SP workspace admin")
+dbutils.widgets.dropdown("app_access", "read_metadata", ["read_metadata", "per_catalog", "per_catalog_manage"], "6. App access to metadata")
+dbutils.widgets.dropdown("make_sp_workspace_admin", "no", ["no", "yes"], "7. Make app SP workspace admin")
 dbutils.widgets.dropdown("action", "install", ["install", "uninstall"], "8. Action")
 dbutils.widgets.dropdown("create_demo_data", "no", ["no", "yes"], "9. Create demo data")
 dbutils.widgets.dropdown("query_identity", "app", ["app", "viewer"], "10. Queries run as (app SP / viewer = OBO)")
+dbutils.widgets.dropdown("reset_settings", "no", ["no", "yes"], "11. Reset saved Admin settings")
 
 # COMMAND ----------
 
@@ -75,7 +77,8 @@ ADMIN_GROUP = dbutils.widgets.get("admin_group").strip()
 USERS_GROUP = dbutils.widgets.get("users_group").strip()
 WAREHOUSE = dbutils.widgets.get("warehouse").strip()
 APP_NAME = dbutils.widgets.get("app_name").strip() or "ucviz"
-GRANT_MANAGE = dbutils.widgets.get("grant_manage") == "yes"
+APP_ACCESS = dbutils.widgets.get("app_access")
+RESET_SETTINGS = dbutils.widgets.get("reset_settings") == "yes"
 MAKE_ADMIN = dbutils.widgets.get("make_sp_workspace_admin") == "yes"
 ACTION = dbutils.widgets.get("action")
 DEMO = dbutils.widgets.get("create_demo_data") == "yes"
@@ -90,6 +93,10 @@ _nb = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebook
 _nb = _nb if _nb.startswith("/Workspace") else "/Workspace" + _nb
 REPO_ROOT = os.path.dirname(os.path.dirname(_nb))
 DEPLOY_DIR = f"/Workspace/Shared/{APP_NAME}_app"
+# Admin-page settings live outside the deploy folder (which is replaced on
+# every run), so they survive updates. The app's SP gets Can Manage on it.
+SETTINGS_DIR = f"/Workspace/Shared/{APP_NAME}_settings"
+SETTINGS_PATH = f"{SETTINGS_DIR}/settings.yaml"
 
 results = []    # (step, status, detail)
 manual_sql = [] # grants the runner couldn't make, to forward to an admin
@@ -102,7 +109,8 @@ def step(name, status, detail=""):
 
 if not re.fullmatch(r"[a-z0-9-]{2,30}", APP_NAME):
     raise ValueError("app_name: 2–30 characters, lowercase letters, numbers and '-' only.")
-print(f"Running as {me.user_name}\nRepo: {REPO_ROOT}\nDeploy folder: {DEPLOY_DIR}\nApp: {APP_NAME}")
+print(f"Running as {me.user_name}\nRepo: {REPO_ROOT}\nDeploy folder: {DEPLOY_DIR}\n"
+      f"Settings: {SETTINGS_PATH}\nApp: {APP_NAME}")
 
 # COMMAND ----------
 
@@ -134,11 +142,12 @@ if ACTION == "uninstall":
         step("Delete app", "OK", APP_NAME)
     except Exception as e:
         step("Delete app", "SKIPPED", str(e)[:200])
-    try:
-        w.workspace.delete(DEPLOY_DIR, recursive=True)
-        step("Delete deploy folder", "OK", DEPLOY_DIR)
-    except Exception as e:
-        step("Delete deploy folder", "SKIPPED", str(e)[:200])
+    for folder in (DEPLOY_DIR, SETTINGS_DIR):
+        try:
+            w.workspace.delete(folder, recursive=True)
+            step("Delete folder", "OK", folder)
+        except Exception as e:
+            step("Delete folder", "SKIPPED", f"{folder}: {str(e)[:160]}")
     print("\nThe app's service principal is removed with the app; its grants go with it.")
     dbutils.notebook.exit("uninstalled")
 
@@ -247,15 +256,15 @@ if ACTION == "install" and DEMO:
         if cat not in CATALOGS:
             CATALOGS.append(cat)
 
-if ACTION == "install" and ALL_CATALOGS:
+if ACTION == "install" and ALL_CATALOGS and APP_ACCESS != "read_metadata":
     for row in spark.sql("SHOW CATALOGS").collect():
         cat = row[0]
         if cat not in SKIP_CATALOGS and not cat.startswith("__") and cat not in CATALOGS:
             CATALOGS.append(cat)
-if ACTION == "install" and not CATALOGS:
+if ACTION == "install" and not CATALOGS and APP_ACCESS != "read_metadata":
     raise ValueError("No catalogs found to cover. Enter catalog names in 'catalogs', "
                      "or set 'create_demo_data' to yes.")
-print(f"Catalogs UCViz will cover: {CATALOGS}")
+print(f"Catalogs UCViz will cover: {'all (READ METADATA on the metastore)' if not CATALOGS else CATALOGS}")
 
 # COMMAND ----------
 
@@ -337,6 +346,28 @@ cfg = yaml.safe_load(cfg_text) or {}
 cfg["catalogs"] = [] if ALL_CATALOGS else CATALOGS
 cfg["admin_groups"] = sorted({*(cfg.get("admin_groups") or []), *([ADMIN_GROUP] if ADMIN_GROUP else [])})
 cfg["query_identity"] = QUERY_IDENTITY
+cfg["settings_path"] = SETTINGS_PATH
+cfg.pop("enable_external_source_writes", None)
+
+# Runtime settings: keep what admins saved in the app unless reset_settings=yes.
+RUNTIME_KEYS = ("catalogs", "max_hops", "max_graph_tables", "layer_rules",
+                "tag_roles", "high_sensitivity_values")
+try:
+    w.workspace.get_status(SETTINGS_PATH)
+    settings_exist = True
+except NotFound:
+    settings_exist = False
+w.workspace.mkdirs(SETTINGS_DIR)
+if settings_exist and not RESET_SETTINGS:
+    step("Admin settings", "OK", f"kept {SETTINGS_PATH} (catalogs etc. as saved in the app; "
+         "set reset_settings=yes to replace them)")
+else:
+    seed = {k: cfg.get(k) for k in RUNTIME_KEYS}
+    body = ("# UCViz runtime settings — written by the installer and the app's Admin page.\n"
+            + yaml.safe_dump(seed, sort_keys=False))
+    w.workspace.upload(SETTINGS_PATH, io.BytesIO(body.encode()),
+                       format=ImportFormat.RAW, overwrite=True)
+    step("Admin settings", "OK", f"{'reset' if settings_exist else 'created'} {SETTINGS_PATH}")
 
 try:
     w.workspace.delete(DEPLOY_DIR, recursive=True)
@@ -361,8 +392,23 @@ for root, dirs, files in os.walk(REPO_ROOT):
         copied += 1
 
 step("Copy app source", "OK", f"{copied} files → {DEPLOY_DIR}")
-step("Configuration", "OK", f"catalogs={cfg['catalogs'] or 'all'}, admin_groups={cfg['admin_groups']}, "
-     f"query_identity={QUERY_IDENTITY}")
+step("Configuration", "OK", f"admin_groups={cfg['admin_groups']}, query_identity={QUERY_IDENTITY}, "
+     f"app_access={APP_ACCESS}")
+
+# The app's SP reads and writes the settings file (Admin page saves).
+try:
+    from databricks.sdk.service.workspace import (WorkspaceObjectAccessControlRequest,
+                                                  WorkspaceObjectPermissionLevel)
+    oid = w.workspace.get_status(SETTINGS_DIR).object_id
+    w.workspace.update_permissions(
+        workspace_object_type="directories", workspace_object_id=str(oid),
+        access_control_list=[WorkspaceObjectAccessControlRequest(
+            service_principal_name=SP,
+            permission_level=WorkspaceObjectPermissionLevel.CAN_MANAGE)])
+    step("Settings folder access", "OK", f"app SP can save Admin settings in {SETTINGS_DIR}")
+except Exception as e:
+    step("Settings folder access", "FAILED",
+         f"give '{SP_NAME}' Can Manage on {SETTINGS_DIR}, or Admin saves will fail: {str(e)[:160]}")
 
 # COMMAND ----------
 
@@ -391,12 +437,19 @@ for sql, why in [
 ]:
     grant(sql, why, SYSTEM_WHO)
 
-for cat in CATALOGS:
-    grant(f"GRANT BROWSE, USE CATALOG, USE SCHEMA ON CATALOG `{cat}` TO {sp}",
-          f"BROWSE/USE on {cat}", f"owner of catalog {cat} or metastore admin")
-    if GRANT_MANAGE:
-        grant(f"GRANT MANAGE ON CATALOG `{cat}` TO {sp}",
-              f"MANAGE on {cat}", f"owner of catalog {cat} or metastore admin")
+if APP_ACCESS == "read_metadata":
+    # One read-only grant: every current and future catalog, including
+    # everyone's grants, row filters, column masks and ABAC policies. No data
+    # access, no USE grants needed.
+    grant(f"GRANT READ METADATA ON METASTORE TO {sp}",
+          "READ METADATA on the metastore", "metastore admin")
+else:
+    for cat in CATALOGS:
+        grant(f"GRANT BROWSE, USE CATALOG, USE SCHEMA ON CATALOG `{cat}` TO {sp}",
+              f"BROWSE/USE on {cat}", f"owner of catalog {cat} or metastore admin")
+        if APP_ACCESS == "per_catalog_manage":
+            grant(f"GRANT MANAGE ON CATALOG `{cat}` TO {sp}",
+                  f"MANAGE on {cat}", f"owner of catalog {cat} or metastore admin")
 
 # COMMAND ----------
 

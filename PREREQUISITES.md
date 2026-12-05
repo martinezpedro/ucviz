@@ -38,7 +38,7 @@ SQL warehouse and the lineage-tracking REST API — it never writes data.
 
 - **App service principal (default, `query_identity: app`)** — created automatically with
   the app. It runs **all** SQL (pickers, lineage trace, Access, Catalog & Schema Grants, Tags,
-  Table Health, Sensitive Data, Principal Access) plus the **lineage-tracking REST API** and
+  Table Health, Principal Access) plus the **lineage-tracking REST API** and
   **SCIM** lookups. Results reflect what the *SP* can see, for every viewer.
 - **Who can use the app** is therefore the access control: grant `CAN_USE` on the app only to
   the dedicated admin group. Every member sees everything the SP can see until v2 per-group
@@ -59,23 +59,29 @@ GRANT USE SCHEMA  ON SCHEMA  system.access TO `<app-sp-application-id>`;
 GRANT SELECT ON TABLE system.access.table_lineage  TO `<app-sp-application-id>`;
 GRANT SELECT ON TABLE system.access.column_lineage TO `<app-sp-application-id>`;
 GRANT USE SCHEMA  ON SCHEMA  system.information_schema TO `<app-sp-application-id>`;
--- metadata visibility on every catalog UCViz should cover (e.g. bronze/silver/gold):
-GRANT BROWSE, USE CATALOG, USE SCHEMA ON CATALOG <catalog> TO `<app-sp-application-id>`;
--- REQUIRED to see *other principals'* grants (Access tab, Catalog & Schema Grants,
--- Principal Access). Grant at CATALOG level so catalog grants are visible too:
-GRANT MANAGE ON CATALOG <catalog> TO `<app-sp-application-id>`;
+-- read-only metadata for every current and future catalog, including other
+-- principals' grants (Access tab, Catalog & Schema Grants, Principal Access).
+-- Needs a metastore admin:
+GRANT READ METADATA ON METASTORE TO `<app-sp-application-id>`;
 ```
 
-- **Why `MANAGE`:** `information_schema` privilege views only show a grant to the caller if
+- **Why `READ METADATA`** (GA Aug 2026): Unity Catalog shows every principal's
+  grants only to metastore admins, owners, and holders of `READ METADATA` or `MANAGE`
+  on the object. `READ METADATA` is read-only — it can't grant, revoke, drop or
+  change anything and gives no data access — and on the metastore it inherits to every
+  current and future catalog with no `USE` privileges needed. It is not in
+  `ALL PRIVILEGES`, so it must be granted explicitly.
+
+- **Older setup — `MANAGE`:** `information_schema` privilege views only show a grant to the caller if
   the caller is the grantee, owns the object, or holds `MANAGE` on it. Verified in testing: with only `BROWSE`/`USE`/`SELECT` the SP saw just its own grants and owners;
   with `MANAGE` on a schema it saw every schema- and table-level grant, but catalog-level
   grants stayed hidden until `MANAGE` is on the catalog. `MANAGE` also allows granting and
   revoking — UCViz never does either (read-only), but the app's identity *can*, so restrict
-  who can deploy/modify the app. Alternatives: make the SP the owner, or a metastore admin.
+  who can deploy/modify the app. It is replaced by `READ METADATA`; revoke it after switching.
 
-- `BROWSE` lets the SP read metadata (information_schema rows, lineage API results) without
-  reading data — UCViz never reads table contents. Without visibility, a catalog's objects
-  are missing from pickers, grants, Principal Access and the lineage graph.
+- UCViz never reads table contents. Without metadata visibility, a catalog's objects are
+  missing from pickers, grants, Principal Access and the lineage graph; the sidebar and
+  Admin → Access Check say which grant is missing.
 - **`CAN_USE` on the SQL warehouse** — granted automatically by binding it as the
   `sql-warehouse-id` app resource.
 - **Workspace-catalog bindings:** information_schema only returns catalogs bound to the
@@ -84,8 +90,8 @@ GRANT MANAGE ON CATALOG <catalog> TO `<app-sp-application-id>`;
   shows SP display names). Reading a **user's group memberships** (Principal Access →
   "Include access through group membership") requires the SP to be a **workspace admin** —
   verified in testing: as a non-admin it got no groups; after adding it to `admins` it resolved
-  them. Add the SP to the workspace `admins` group (INSTALL.md step 6). Without it the page
-  says so and shows direct access only.
+  them. Optionally add the SP to the workspace `admins` group (INSTALL.md step 6; the
+  installer's default is no). Without it the page says so and shows direct access only.
 
 ## 6. Admin page access
 
@@ -96,12 +102,10 @@ GRANT MANAGE ON CATALOG <catalog> TO `<app-sp-application-id>`;
 - The check runs in SQL as the signed-in user (`is_member` for workspace groups such as
   `admins`, `is_account_group_member` for account groups), so it needs no SCIM rights.
 - It **fails closed**: if membership can't be checked, Admin is denied.
-- Admin edits are written to the running app's copy of `config/app_config.yaml`; a redeploy
-  replaces it with the repo version. Commit config changes to the repo.
-- **External Sources** registration (writes UC External Metadata / external lineage as the SP)
-  is hidden unless `enable_external_source_writes: true` — keep it off for a read-only install.
+- Admin edits are saved by the app SP to the settings file (`settings_path`, a workspace file
+  outside the deployed source), so they survive restarts, redeploys and installer re-runs.
 
-## 7. Configuration — `config/app_config.yaml` (editable in the Admin page)
+## 7. Configuration — `config/app_config.yaml` defaults, Admin-page settings file
 
 - `catalogs` — the scan scope (empty = every catalog the caller can see). **Set it at a
   customer**: with `query_identity: app` an empty list shows every catalog the SP can browse
@@ -113,15 +117,16 @@ GRANT MANAGE ON CATALOG <catalog> TO `<app-sp-application-id>`;
 - `high_sensitivity_values` — tag values rendered as high-severity (red).
 - `admin_groups` — groups allowed into the Admin page.
 
-If the deployed filesystem is read-only, Admin edits live in session state and can be
-downloaded as YAML to redeploy.
+`catalogs`, `max_hops`, `max_graph_tables`, `layer_rules`, `tag_roles` and
+`high_sensitivity_values` are saved from the Admin page to the settings file and override
+the defaults here. `admin_groups` and `query_identity` are deploy-time (installer).
 
 ## 8. What each panel needs to show something
 
 - **Lineage graph** — UC lineage captured for the table (REST API returns upstream/downstream).
 - **Access** — table/schema/catalog grants and/or an owner on the tables.
 - **Tags & Table Health** — table/column tags, column masks (CLS), row filters (RLS).
-- **Sensitive Data** — nothing extra; it's a heuristic scan of column *names*.
+- **Sensitive-column checks (Table Health)** — nothing extra; a heuristic scan of column *names*.
 
 ## Notes
 

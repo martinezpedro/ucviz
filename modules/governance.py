@@ -69,8 +69,8 @@ def build_health_findings(
                     "pillar": PILLAR_GOVERNANCE,
                     "check": "Unclassified sensitive data",
                     "issue": f"Column `{r['column']}` looks like "
-                             f"{r['category']} but carries no classification "
-                             "tag or mask.",
+                             f"{r['category']} ({r.get('why') or 'name match'})"
+                             " but carries no classification tag or mask.",
                     "recommendation": r["recommendation"],
                 })
 

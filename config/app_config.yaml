@@ -1,13 +1,13 @@
 # -----------------------------------------------------------------------------
 # UCViz admin-managed configuration.
 #
-# Nothing here is customer-specific by default. The Admin panel (pages/admin.py)
-# edits this file. If the app's runtime filesystem is read-only, edits live in
-# session state for the session and can be downloaded for redeploy.
+# Deploy-time defaults. Nothing here is customer-specific. The installer writes
+# a copy into the deployed app; the Admin page saves its changes to the
+# settings file (see settings_path at the bottom), not to this file.
 # -----------------------------------------------------------------------------
 
-# Catalogs the app is allowed to scan. Empty list => scan every catalog the
-# caller can see via system.information_schema.
+# Catalogs the app shows. Empty list => every catalog the query identity can
+# see via system.information_schema (including catalogs created later).
 catalogs: []
 
 # Which identity runs SQL: "app" (default — the app service principal runs
@@ -83,7 +83,9 @@ admin_groups:
   - metastore_admins
   - admins
 
-# UCViz is read-only. The Admin -> External Sources tab can register External
-# Metadata / external lineage in Unity Catalog (as the app SP); those write
-# controls are hidden unless this is true.
-enable_external_source_writes: false
+# Workspace file holding the settings admins change in the Admin page
+# (catalogs, limits, layer rules, tag roles). Set by the installer to
+# /Workspace/Shared/<app>_settings/settings.yaml — outside the deployed source,
+# so saves survive restarts, redeploys and installer re-runs. Values there
+# override the defaults in this file. Empty = saving from the Admin page is off.
+settings_path: ""

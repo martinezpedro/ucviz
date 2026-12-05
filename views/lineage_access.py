@@ -43,12 +43,8 @@ from modules.permissions_lookup import (
     scope_grants,
     tables_for_grantee,
 )
-from modules.pii_scan import (
-    STATUS_MASKED,
-    STATUS_UNCLASSIFIED,
-    pii_stats,
-    scan_columns,
-)
+from modules.access_check import explain_catalog
+from modules.pii_scan import pii_stats, scan_columns
 from modules.principals import build_principal_lookup
 from modules.governance import build_health_findings, health_stats
 from modules.tags_lookup import (
@@ -86,7 +82,7 @@ NO_PICK = ("(none)", NO_TABLES, SEARCH_PROMPT, PICK_PROMPT)
 
 # Single-table lineage modes.
 MODE_TRACE = "Full trace (cross-catalog)"
-MODE_STEP = "Step-by-step (real-time API)"
+MODE_STEP = "Step-by-step"
 DIRECTIONS = {"Upstream + downstream": "both", "Upstream only": "upstream"}
 
 # Fallback cap on how many schema tables may seed the lineage graph before the
@@ -134,6 +130,22 @@ def _search_tables(viewer: str, term: str,
 
 
 @st.cache_data(ttl=300, show_spinner=False)
+def _explain(catalog: str, error: str | None) -> str:
+    # Why a catalog lists nothing (missing grant, or not bound to this
+    # workspace). Cached: it makes a couple of REST calls.
+    return explain_catalog(catalog, Exception(error) if error else None)
+
+
+def _safe_list(loader, *args) -> list[str]:
+    """Run a picker loader; on failure show why in the sidebar, return []."""
+    try:
+        return loader(*args)
+    except Exception as exc:  # noqa: BLE001
+        st.warning(f"Could not list tables: {str(exc).splitlines()[0][:200]}")
+        return []
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def _scope_grants(viewer: str, catalog: str | None, schema: str | None,
                   include_inherited: bool):
     df = scope_grants(catalog, schema, include_inherited)
@@ -141,9 +153,10 @@ def _scope_grants(viewer: str, catalog: str | None, schema: str | None,
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def _neighbors(viewer: str, node: str) -> dict:
+def _neighbors(viewer: str, node: str, realtime: bool) -> dict:
     # One-hop upstream/downstream for a node, cached — powers click-to-expand.
-    return direct_neighbors(node)
+    # Only the root uses the (account-wide rate-limited) real-time API.
+    return direct_neighbors(node, realtime=realtime)
 
 
 # Loaders that back the large-schema narrowing gate (one query each, cached).
@@ -458,67 +471,6 @@ def render_tags(tags_summary, layer_filter, perms):
                 unsafe_allow_html=True)
 
 
-def render_pii_scan(findings, layer_filter, perms):
-    if findings is None or findings.empty:
-        ic = icon("check-circle", size=18, color=ui.STATUS_COLORS["granted"])
-        st.markdown(f'<div class="uc-alert uc-alert-green">{ic}'
-                    "No columns matched sensitive-data patterns in this chain."
-                    "</div>", unsafe_allow_html=True)
-        return
-
-    layer_of = dict(zip(perms["table"], perms["layer"])) if not perms.empty else {}
-
-    # Apply the layer filter for consistency with the rest of the page.
-    rows_all = [r for _, r in findings.iterrows()
-                if layer_filter is None or layer_of.get(r["table"]) in layer_filter]
-    unclassified = [r for r in rows_all if r["status"] == STATUS_UNCLASSIFIED]
-
-    n = len(unclassified)
-    if n:
-        ic = icon("alert-triangle", size=18, color=ui.STATUS_COLORS["missing"])
-        st.markdown(
-            f'<div class="uc-alert uc-alert-red">{ic}'
-            f"<b>{n} column{'s' if n != 1 else ''} look like sensitive data "
-            "but are not classified or masked</b> — review and tag/mask below."
-            "</div>", unsafe_allow_html=True)
-    else:
-        ic = icon("check-circle", size=18, color=ui.STATUS_COLORS["granted"])
-        st.markdown(f'<div class="uc-alert uc-alert-green">{ic}'
-                    "All detected sensitive columns are already classified or "
-                    "masked.</div>", unsafe_allow_html=True)
-
-    sev_color = {"high": "#ff3621", "medium": "#ffab00", "low": "#8892b0"}
-    status_color = {STATUS_UNCLASSIFIED: "#ff3621", "Classified": "#00a972",
-                    STATUS_MASKED: "#077a9d"}
-    header = ("<tr><th>Table</th><th>Column</th><th>Type</th>"
-              "<th>Likely Category</th><th>Why</th><th>Status</th>"
-              "<th>Recommendation</th></tr>")
-    body = []
-    shown = 0
-    for r in rows_all:
-        if shown >= MAX_PERM_ROWS:
-            break
-        issue = r["status"] == STATUS_UNCLASSIFIED
-        cls = " class='issue'" if issue else ""
-        body.append(
-            f"<tr{cls}>"
-            f'<td><code>{ui.esc(r["table"].split(".")[-1])}</code></td>'
-            f'<td><code>{ui.esc(r["column"])}</code></td>'
-            f'<td class="uc-muted">{ui.esc(r["data_type"])}</td>'
-            f"<td>{ui.pill(r['category'], sev_color.get(r['severity'], ui.MUTED), dark_text=r['severity']=='medium')}</td>"
-            f'<td class="uc-muted">{ui.esc(r["why"])}</td>'
-            f"<td>{ui.pill(r['status'], status_color.get(r['status'], ui.MUTED), dark_text=r['status']==STATUS_MASKED)}</td>"
-            f'<td><code>{ui.esc(r["recommendation"])}</code></td></tr>'
-        )
-        shown += 1
-    st.markdown(f'<table class="uc">{header}{"".join(body)}</table>',
-                unsafe_allow_html=True)
-    if len(rows_all) > shown:
-        st.markdown(f'<div class="uc-muted" style="margin-top:6px;">Showing '
-                    f"{shown} of {len(rows_all)} flagged columns.</div>",
-                    unsafe_allow_html=True)
-
-
 def render_table_health(findings):
     """Consolidated per-table governance warnings, most severe first."""
     n = 0 if findings is None or findings.empty else len(findings)
@@ -627,18 +579,28 @@ def sidebar(cfg, viewer, qp):
 
         st.markdown('<div class="uc-header">Schema</div>',
                     unsafe_allow_html=True)
+        schema_problem = None
         if all_catalogs:
             schemas, sch_opts = [], [ALL_SCHEMAS]
         else:
-            schemas = (visible_schemas(cfg, viewer, catalog,
-                                       _schemas(viewer, catalog))
-                       if real_catalog else [])
+            schemas = []
+            if real_catalog:
+                try:
+                    schemas = visible_schemas(cfg, viewer, catalog,
+                                              _schemas(viewer, catalog))
+                except Exception as exc:  # noqa: BLE001
+                    schema_problem = _explain(catalog, str(exc))
+                if not schemas and schema_problem is None:
+                    schema_problem = _explain(catalog, None)
             sch_opts = ([ALL_SCHEMAS] + schemas) if schemas else ["(none)"]
         # Pre-select the first schema that has tables, not just the first
         # name (a new catalog's empty `default` schema sorts first).
         first_schema = None
         if schemas:
-            filled = set(_schemas_with_tables(viewer, catalog))
+            try:
+                filled = set(_schemas_with_tables(viewer, catalog))
+            except Exception:  # noqa: BLE001 — only a pre-selection hint
+                filled = set()
             first_schema = next((s for s in schemas if s in filled), schemas[0])
         _seed_widget("sel_schema", qp.get("schema"), sch_opts)
         _prune_widget("sel_schema", sch_opts, first_schema)
@@ -646,6 +608,8 @@ def sidebar(cfg, viewer, qp):
         schema = st.selectbox("Schema", options=sch_opts, key="sel_schema",
                               label_visibility="collapsed",
                               disabled=all_catalogs)
+        if schema_problem:
+            st.warning(schema_problem)
 
         q_table = qp.get("table")
         if all_catalogs:
@@ -659,8 +623,8 @@ def sidebar(cfg, viewer, qp):
             term = st.text_input("Find a table", key="table_search",
                                  placeholder="table name contains…",
                                  label_visibility="collapsed")
-            tables = (_search_tables(viewer, term.strip(), allowed)
-                      if term.strip() else [])
+            tables = (_safe_list(_search_tables, viewer, term.strip(),
+                                 allowed) if term.strip() else [])
             if q_table and q_table.count(".") == 2 and q_table not in tables:
                 tables = [q_table] + tables
             if carried and carried not in tables:
@@ -670,12 +634,13 @@ def sidebar(cfg, viewer, qp):
         elif schema == ALL_SCHEMAS:
             st.markdown('<div class="uc-header">Table</div>',
                         unsafe_allow_html=True)
-            tables = _tables_in_catalog(viewer, catalog) if real_catalog else []
+            tables = (_safe_list(_tables_in_catalog, viewer, catalog)
+                      if real_catalog else [])
             options = ([ALL_TABLES_CATALOG] + tables) if tables else [NO_TABLES]
         else:
             st.markdown('<div class="uc-header">Table</div>',
                         unsafe_allow_html=True)
-            tables = (_tables_in(viewer, catalog, schema)
+            tables = (_safe_list(_tables_in, viewer, catalog, schema)
                       if schema and schema != "(none)" else [])
             options = ([ALL_TABLES] + tables) if tables else [NO_TABLES]
         _seed_widget("sel_table", q_table, options)
@@ -848,7 +813,7 @@ def render_results(graph, chain, tags_summary, perms, pii_findings, health,
             st.markdown(
                 f'<div class="uc-muted" style="margin:6px 0;">Inspecting '
                 f'<span class="uc-code">{ui.esc(names)}</span> — the Access, '
-                "Table Health, Tags and Sensitive Data tabs are scoped to "
+                "Table Health and Tags tabs are scoped to "
                 f"{'these tables' if len(selected) > 1 else 'this table'}.</div>",
                 unsafe_allow_html=True)
         with bcol:
@@ -872,9 +837,9 @@ def render_results(graph, chain, tags_summary, perms, pii_findings, health,
         perms_v, pii_v, tags_v, health_v = (perms, pii_findings, tags_summary,
                                             health)
 
-    (tab_lin, tab_access, tab_scope, tab_health, tab_tags,
-     tab_pii) = st.tabs(["Lineage", "Access", "Catalog & Schema Grants",
-                         "Table Health", "Tags", "Sensitive Data"])
+    (tab_lin, tab_access, tab_scope, tab_health,
+     tab_tags) = st.tabs(["Lineage", "Access", "Catalog & Schema Grants",
+                          "Table Health", "Tags"])
 
     with tab_lin:
         hint = ("Click a node to select it — it highlights and scopes the other "
@@ -952,9 +917,6 @@ def render_results(graph, chain, tags_summary, perms, pii_findings, health,
 
     with tab_tags:
         render_tags(tags_v, layer_filter, perms_v)
-
-    with tab_pii:
-        render_pii_scan(pii_v, layer_filter, perms_v)
 
 
 # --------------------------------------------------------------------------- #
@@ -1072,7 +1034,7 @@ def main():
         expanded = st.session_state.get("flow_expanded", [root])
         try:
             graph = build_visible_graph(
-                root, expanded, lambda n: _neighbors(viewer, n),
+                root, expanded, lambda n: _neighbors(viewer, n, n == root),
                 cfg.get("layer_rules"))
         except Exception as exc:
             st.error(f"Lineage traversal failed: {exc}")

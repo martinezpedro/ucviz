@@ -1,9 +1,9 @@
 """UCViz Admin panel — catalog access, connection test, layer & tag config.
 
 Admin-only: access is gated on the caller's group membership (config
-``admin_groups``). Config edits are written back to ``config/app_config.yaml``
-when the filesystem is writable; otherwise they persist for the session and can
-be downloaded for redeploy.
+``admin_groups``). Edits are saved by the app's service principal to the
+settings file set up by the installer (a workspace file outside the deployed
+source), so they survive restarts, redeploys and installer re-runs.
 """
 
 from __future__ import annotations
@@ -12,17 +12,20 @@ import pandas as pd
 import streamlit as st
 
 from modules import ui
+from modules.access_check import (
+    READ_METADATA_SQL,
+    app_sp_id,
+    check_catalog,
+    grant_hint,
+)
 from modules.db import (
     current_user,
     load_config,
+    query_identity,
     run_query,
     save_config,
+    settings_status,
     viewer_in_any_group,
-)
-from modules.external_sources import (
-    link_source_to_table,
-    list_external_sources,
-    register_external_source,
 )
 from modules.icons import icon
 
@@ -50,35 +53,46 @@ def all_catalogs() -> list[str]:
     try:
         df = run_query(
             "SELECT catalog_name FROM system.information_schema.catalogs "
-            "ORDER BY catalog_name"
+            "WHERE catalog_name <> 'system' ORDER BY catalog_name"
         )
         return df["catalog_name"].astype(str).tolist() if not df.empty else []
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        st.error("Could not list catalogs: "
+                 f"{str(exc).splitlines()[0][:200]}. {grant_hint()}")
         return []
 
 
 def persist(cfg: dict):
-    """Save config, falling back to session + download when read-only."""
-    if save_config(cfg):
-        st.success("Configuration saved to config/app_config.yaml.")
+    """Save runtime settings; every page picks them up on its next run."""
+    ok, msg = save_config(cfg)
+    if ok:
+        # Picker/lineage caches were built with the old settings.
+        st.cache_data.clear()
+        st.success(msg + " Every page uses the new settings now.")
     else:
-        st.session_state["ucviz_config_override"] = cfg
-        import yaml
+        st.error(msg)
 
-        st.warning(
-            "Filesystem is read-only — changes are held for this session. "
-            "Download the YAML below and redeploy to persist."
-        )
-        st.download_button(
-            "Download app_config.yaml",
-            data=yaml.safe_dump(cfg, sort_keys=False),
-            file_name="app_config.yaml",
-            mime="text/yaml",
-        )
+
+def render_catalog_checks(catalogs: list[str]):
+    """Per-catalog: can the query identity list schemas and see grants?"""
+    rows = []
+    with st.spinner("Checking catalog access…"):
+        for cat in catalogs:
+            r = check_catalog(cat)
+            rows.append(
+                "<tr><td><code>" + ui.esc(cat) + "</code></td><td>"
+                + ui.status_cell(r["status"]) + "</td><td>"
+                + ui.esc("—" if r["schemas"] is None else str(r["schemas"]))
+                + "</td><td class='uc-muted'>" + ui.esc(r["detail"])
+                + "</td></tr>")
+    st.markdown(
+        '<table class="uc"><tr><th>Catalog</th><th>Access</th><th>Schemas '
+        f'visible</th><th>Detail</th></tr>{"".join(rows)}</table>',
+        unsafe_allow_html=True)
 
 
 def main():
-    cfg = st.session_state.get("ucviz_config_override") or load_config()
+    cfg = load_config()
     user = current_user()
 
     st.markdown(
@@ -97,16 +111,30 @@ def main():
                    f"{', '.join(cfg.get('admin_groups', [])) or '(none set)'}")
         return
 
-    tab_cat, tab_conn, tab_layers, tab_tags, tab_ext = st.tabs(
+    status = settings_status()
+    if not status["ok"]:
+        st.warning(status["message"])
+
+    tab_cat, tab_conn, tab_layers, tab_tags = st.tabs(
         ["Catalog Access", "Connection Test", "Layer Mapping",
-         "Tag Definitions", "External Sources"]
+         "Tag Definitions"]
     )
 
     # ---- Catalog Access ------------------------------------------------- #
     with tab_cat:
         ui.section("Catalog Access Manager", "database")
-        st.caption("Choose which catalogs UCViz may scan. Empty = every "
-                   "catalog the service principal can see.")
+        who = ("the app's service principal" if query_identity() == "app"
+               else "each signed-in user")
+        st.caption(f"Choose which catalogs UCViz shows. Empty = every catalog "
+                   f"{who} can see, including catalogs created later. Saved "
+                   "settings apply right away — no reinstall.")
+        if query_identity() == "app":
+            st.markdown(
+                '<div class="uc-muted" style="margin:4px 0 10px;">Recommended '
+                "access for the app (read-only, covers every current and "
+                "future catalog — a metastore admin runs it once):</div>",
+                unsafe_allow_html=True)
+            st.code(READ_METADATA_SQL.format(sp=app_sp_id()), language="sql")
         available = all_catalogs()
         current = [c for c in cfg.get("catalogs", []) if c in available] \
             if available else cfg.get("catalogs", [])
@@ -126,6 +154,19 @@ def main():
             cfg["max_hops"] = max_hops
             cfg["max_graph_tables"] = max_graph_tables
             persist(cfg)
+
+        ui.section("Access Check", "shield")
+        st.caption("Can the app list each catalog's schemas and see everyone's "
+                   "grants? Checks the selected catalogs (or pick some above).")
+        if st.button("Check selected catalogs"):
+            targets = chosen or []
+            if not targets:
+                st.info("Select one or more catalogs above to check them.")
+            else:
+                render_catalog_checks(targets[:50])
+                if len(targets) > 50:
+                    st.caption(f"Checked the first 50 of {len(targets)}.")
+                st.caption(grant_hint())
 
     # ---- Connection Test ------------------------------------------------ #
     with tab_conn:
@@ -155,7 +196,8 @@ def main():
             for cat in cfg.get("catalogs", []):
                 safe = cat.replace("`", "")
                 check(f"catalog: {cat}",
-                      f"SELECT 1 FROM `{safe}`.information_schema.tables LIMIT 1")
+                      "SELECT 1 FROM system.information_schema.tables "
+                      f"WHERE table_catalog = '{safe.replace(chr(39), chr(39) * 2)}' LIMIT 1")
 
             rows = []
             for label, ok, detail in checks:
@@ -224,50 +266,6 @@ def main():
             }
             cfg["high_sensitivity_values"] = split(high)
             persist(cfg)
-
-    # ---- External Sources ---------------------------------------------- #
-    with tab_ext:
-        ui.section("External Sources", "network")
-        st.caption("Register a source system as UC External Metadata and link "
-                   "it upstream to a bronze table via the External Lineage API.")
-
-        existing = list_external_sources()
-        if existing:
-            rows = "".join(
-                f"<tr><td>{ui.esc(s['name'])}</td>"
-                f"<td>{ui.esc(s['system_type'])}</td>"
-                f"<td class='uc-muted'>{ui.esc(s['url'])}</td></tr>"
-                for s in existing
-            )
-            st.markdown('<table class="uc"><tr><th>Name</th><th>Type</th>'
-                        f'<th>URL</th></tr>{rows}</table>',
-                        unsafe_allow_html=True)
-        else:
-            st.markdown('<div class="uc-muted">No external metadata objects '
-                        "registered (or API unavailable).</div>",
-                        unsafe_allow_html=True)
-
-        if not cfg.get("enable_external_source_writes"):
-            st.caption("Registering sources is disabled — UCViz is read-only. "
-                       "Set `enable_external_source_writes: true` in the "
-                       "config to allow it.")
-            return
-        st.divider()
-        c1, c2 = st.columns(2)
-        with c1:
-            name = st.text_input("Source name")
-            system_type = st.text_input("System type", value="OTHER")
-            desc = st.text_input("Description")
-            url = st.text_input("URL")
-            if st.button("Register source"):
-                res = register_external_source(name, system_type, desc, url)
-                st.write(res)
-        with c2:
-            src = st.text_input("Link — source name")
-            tgt = st.text_input("Link — target table (catalog.schema.table)")
-            if st.button("Create lineage link"):
-                res = link_source_to_table(src, tgt)
-                st.write(res)
 
 
 # Streamlit executes page files top-to-bottom on navigation.
