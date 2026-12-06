@@ -92,11 +92,47 @@ DEMO_SCHEMAS = ["ucviz_demo_bronze", "ucviz_demo_silver", "ucviz_demo_gold"]
 _nb = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
 _nb = _nb if _nb.startswith("/Workspace") else "/Workspace" + _nb
 REPO_ROOT = os.path.dirname(os.path.dirname(_nb))
-DEPLOY_DIR = f"/Workspace/Shared/{APP_NAME}_app"
+# Both folders live in the installer's home, not /Workspace/Shared: everything
+# under Shared is editable by every workspace user and can't opt out. Home
+# folders are private to their owner and workspace admins; the installer adds
+# the admin group (Can Manage) and the app's SP (Can Manage on settings only).
+BASE_DIR = f"/Workspace/Users/{me.user_name}/.ucviz/{APP_NAME}"
+DEPLOY_DIR = f"{BASE_DIR}/app"
 # Admin-page settings live outside the deploy folder (which is replaced on
-# every run), so they survive updates. The app's SP gets Can Manage on it.
-SETTINGS_DIR = f"/Workspace/Shared/{APP_NAME}_settings"
+# every run), so they survive updates.
+SETTINGS_DIR = f"{BASE_DIR}/settings"
 SETTINGS_PATH = f"{SETTINGS_DIR}/settings.yaml"
+# Earlier versions used these shared folders; they are moved and removed.
+LEGACY_DIRS = [f"/Workspace/Shared/{APP_NAME}_app", f"/Workspace/Shared/{APP_NAME}_settings"]
+
+
+def _exists(path):
+    try:
+        w.workspace.get_status(path)
+        return True
+    except NotFound:
+        return False
+
+
+def previous_install():
+    """(source folder, settings file, deployed config) of the app's current
+    deployment, if any."""
+    try:
+        a = w.apps.get(APP_NAME)
+    except NotFound:
+        return None, None, {}
+    src = ((a.active_deployment.source_code_path if a.active_deployment else None)
+           or a.default_source_code_path)
+    if not src:
+        return None, None, {}
+    try:
+        prev = yaml.safe_load(w.workspace.download(f"{src}/config/app_config.yaml").read()) or {}
+    except Exception:
+        return src, None, {}
+    return src, (prev.get("settings_path") or None), prev
+
+
+PREV_SRC, PREV_SETTINGS, PREV_CFG = previous_install()
 
 results = []    # (step, status, detail)
 manual_sql = [] # grants the runner couldn't make, to forward to an admin
@@ -142,7 +178,10 @@ if ACTION == "uninstall":
         step("Delete app", "OK", APP_NAME)
     except Exception as e:
         step("Delete app", "SKIPPED", str(e)[:200])
-    for folder in (DEPLOY_DIR, SETTINGS_DIR):
+    folders = [BASE_DIR] + [d for d in LEGACY_DIRS if _exists(d)]
+    if PREV_SETTINGS and not PREV_SETTINGS.startswith(BASE_DIR + "/"):
+        folders.append(os.path.dirname(PREV_SETTINGS))
+    for folder in dict.fromkeys(folders):
         try:
             w.workspace.delete(folder, recursive=True)
             step("Delete folder", "OK", folder)
@@ -354,15 +393,33 @@ cfg.pop("enable_external_source_writes", None)
 # Runtime settings: keep what admins saved in the app unless reset_settings=yes.
 RUNTIME_KEYS = ("catalogs", "max_hops", "max_graph_tables", "lineage_days",
                 "layer_rules", "tag_roles", "high_sensitivity_values")
-try:
-    w.workspace.get_status(SETTINGS_PATH)
-    settings_exist = True
-except NotFound:
-    settings_exist = False
+settings_exist = _exists(SETTINGS_PATH)
+# The live settings are wherever the running app reads them from; when that's
+# another folder (an earlier version, or another admin's install), bring them here.
+carried = None
+if PREV_SETTINGS and PREV_SETTINGS != SETTINGS_PATH and not RESET_SETTINGS:
+    try:
+        carried = w.workspace.download(PREV_SETTINGS).read()
+    except Exception as e:
+        step("Admin settings", "WARNING", f"couldn't read the current settings at {PREV_SETTINGS} "
+             f"({str(e)[:120]}); using {'the saved copy' if settings_exist else 'defaults'}")
 w.workspace.mkdirs(SETTINGS_DIR)
-if settings_exist and not RESET_SETTINGS:
+if carried is not None:
+    w.workspace.upload(SETTINGS_PATH, io.BytesIO(carried), format=ImportFormat.RAW, overwrite=True)
+    step("Admin settings", "OK", f"moved from {PREV_SETTINGS} to {SETTINGS_PATH} (kept as saved)")
+elif settings_exist and not RESET_SETTINGS:
     step("Admin settings", "OK", f"kept {SETTINGS_PATH} (catalogs etc. as saved in the app; "
          "set reset_settings=yes to replace them)")
+elif not settings_exist and PREV_CFG and not PREV_SETTINGS and not RESET_SETTINGS:
+    # Upgrading from a version without a settings file: its Admin changes were
+    # saved into the deployed config, so start from those values.
+    seed = {k: PREV_CFG.get(k, cfg.get(k)) for k in RUNTIME_KEYS}
+    body = ("# UCViz runtime settings — written by the installer and the app's Admin page.\n"
+            + yaml.safe_dump(seed, sort_keys=False))
+    w.workspace.upload(SETTINGS_PATH, io.BytesIO(body.encode()),
+                       format=ImportFormat.RAW, overwrite=True)
+    step("Admin settings", "OK", f"created {SETTINGS_PATH} from the running app's settings "
+         f"(catalogs: {', '.join(seed.get('catalogs') or []) or 'all'})")
 else:
     seed = {k: cfg.get(k) for k in RUNTIME_KEYS}
     body = ("# UCViz runtime settings — written by the installer and the app's Admin page.\n"
@@ -397,20 +454,39 @@ step("Copy app source", "OK", f"{copied} files → {DEPLOY_DIR}")
 step("Configuration", "OK", f"admin_groups={cfg['admin_groups']}, query_identity={QUERY_IDENTITY}, "
      f"app_access={APP_ACCESS}")
 
-# The app's SP reads and writes the settings file (Admin page saves).
-try:
-    from databricks.sdk.service.workspace import (WorkspaceObjectAccessControlRequest,
-                                                  WorkspaceObjectPermissionLevel)
-    oid = w.workspace.get_status(SETTINGS_DIR).object_id
+# Folder access: the app's SP reads and writes the settings file (Admin page
+# saves); the admin group can manage both folders. Nobody else can see them.
+from databricks.sdk.service.workspace import (WorkspaceObjectAccessControlRequest,
+                                              WorkspaceObjectPermissionLevel)
+
+
+def _share(folder, level=WorkspaceObjectPermissionLevel.CAN_MANAGE, **who):
+    oid = w.workspace.get_status(folder).object_id
     w.workspace.update_permissions(
         workspace_object_type="directories", workspace_object_id=str(oid),
         access_control_list=[WorkspaceObjectAccessControlRequest(
-            service_principal_name=SP,
-            permission_level=WorkspaceObjectPermissionLevel.CAN_MANAGE)])
+            permission_level=level, **who)])
+
+
+try:
+    _share(SETTINGS_DIR, service_principal_name=SP)
     step("Settings folder access", "OK", f"app SP can save Admin settings in {SETTINGS_DIR}")
 except Exception as e:
     step("Settings folder access", "FAILED",
          f"give '{SP_NAME}' Can Manage on {SETTINGS_DIR}, or Admin saves will fail: {str(e)[:160]}")
+# Databricks Apps docs: the app's SP needs read access to its source folder.
+try:
+    _share(DEPLOY_DIR, WorkspaceObjectPermissionLevel.CAN_READ, service_principal_name=SP)
+    step("Source folder access", "OK", f"app SP can read {DEPLOY_DIR}")
+except Exception as e:
+    step("Source folder access", "WARNING",
+         f"give '{SP_NAME}' Can Read on {DEPLOY_DIR}: {str(e)[:160]}")
+if ADMIN_GROUP:
+    try:
+        _share(BASE_DIR, group_name=ADMIN_GROUP)
+        step("App folder access", "OK", f"{ADMIN_GROUP} can manage {BASE_DIR}; other users can't see it")
+    except Exception as e:
+        step("App folder access", "WARNING", f"couldn't share {BASE_DIR} with {ADMIN_GROUP}: {str(e)[:160]}")
 
 # COMMAND ----------
 
@@ -496,6 +572,23 @@ state = dep.status.state.value if dep.status and dep.status.state else "UNKNOWN"
 step("Deploy", "OK" if state == "SUCCEEDED" else "FAILED",
      (dep.status.message or "") if dep.status else "")
 
+# Remove the folders earlier versions kept under /Workspace/Shared (editable by
+# every user), now that the app runs from the private folder.
+if state == "SUCCEEDED":
+    old_dirs = list(LEGACY_DIRS)
+    if PREV_SRC and PREV_SRC.startswith("/Workspace/Shared/"):
+        old_dirs.append(PREV_SRC)
+    if PREV_SETTINGS and PREV_SETTINGS.startswith("/Workspace/Shared/"):
+        old_dirs.append(os.path.dirname(PREV_SETTINGS))
+    for d in dict.fromkeys(old_dirs):
+        if d in (DEPLOY_DIR, SETTINGS_DIR) or not _exists(d):
+            continue
+        try:
+            w.workspace.delete(d, recursive=True)
+            step("Remove old shared folder", "OK", d)
+        except Exception as e:
+            step("Remove old shared folder", "WARNING", f"{d}: {str(e)[:160]} — delete it by hand")
+
 # COMMAND ----------
 
 # MAGIC %md ## 7. Who can use the app
@@ -527,7 +620,7 @@ except Exception as e:
 
 app = w.apps.get(APP_NAME)
 rows = "".join(
-    f"<tr><td>{s}</td><td style='color:{ {'OK':'#00a972','SKIPPED':'#8892b0'}.get(st,'#ff3621') };font-weight:600'>{st}</td><td>{d}</td></tr>"
+    f"<tr><td>{s}</td><td style='color:{ {'OK':'#00a972','SKIPPED':'#8892b0','WARNING':'#d97706'}.get(st,'#ff3621') };font-weight:600'>{st}</td><td>{d}</td></tr>"
     for s, st, d in results)
 todo = ""
 if manual_sql:

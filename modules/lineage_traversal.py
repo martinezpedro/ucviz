@@ -182,6 +182,28 @@ _WRITE_COND = ("coalesce(direct_access, true) AND coalesce(target_type, 'TABLE')
                "NOT IN ('VIEW', 'METRIC_VIEW')")
 
 
+# entity_metadata fields that newer workspaces have but the docs don't list
+# everywhere (app_id) or that arrived late (genie_space_id). Probed once; a
+# missing field becomes NULL instead of failing every lineage query.
+_OPTIONAL_META = ("genie_space_id", "app_id")
+_meta_ok: dict[str, bool] = {}
+
+
+def _m(field: str) -> str:
+    """SQL for ``entity_metadata.<field>``, or NULL when the field doesn't exist."""
+    if field not in _meta_ok:
+        try:
+            run_query(f"SELECT entity_metadata.{field} FROM system.access.table_lineage LIMIT 0")
+            _meta_ok[field] = True
+        except Exception as exc:
+            # Only a missing field disables it; other errors (auth, warehouse)
+            # surface from the real query as before.
+            _meta_ok[field] = not any(k in str(exc).upper() for k in
+                                      ("FIELD_NOT_FOUND", "UNRESOLVED_FIELD",
+                                       "NO SUCH STRUCT FIELD", "CANNOT RESOLVE"))
+    return f"entity_metadata.{field}" if _meta_ok[field] else "CAST(NULL AS STRING)"
+
+
 def _fetch_upstream(frontier: set[str], days: int = 90):
     """Return distinct source->target edges whose target is in ``frontier``.
 
@@ -204,8 +226,8 @@ def _fetch_upstream(frontier: set[str], days: int = 90):
             MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.notebook_id END)                     AS notebook_id,
             MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.dashboard_id END)                    AS dashboard_id,
             MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.sql_query_id END)                    AS query_id,
-            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.genie_space_id END)                  AS genie_space_id,
-            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.app_id END)                          AS app_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN {_m('genie_space_id')} END)                  AS genie_space_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN {_m('app_id')} END)                          AS app_id,
             MAX(created_by)   AS created_by,
             MAX(event_date)   AS last_seen
         FROM system.access.table_lineage
@@ -239,8 +261,8 @@ def _fetch_downstream(frontier: set[str], days: int = 90):
             MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.notebook_id END)                     AS notebook_id,
             MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.dashboard_id END)                    AS dashboard_id,
             MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.sql_query_id END)                    AS query_id,
-            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.genie_space_id END)                  AS genie_space_id,
-            MAX(CASE WHEN {_WRITE_COND} THEN entity_metadata.app_id END)                          AS app_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN {_m('genie_space_id')} END)                  AS genie_space_id,
+            MAX(CASE WHEN {_WRITE_COND} THEN {_m('app_id')} END)                          AS app_id,
             MAX(created_by)   AS created_by,
             MAX(event_date)   AS last_seen
         FROM system.access.table_lineage
@@ -770,8 +792,8 @@ def table_writers(table: str, days: int = 90) -> list[dict]:
                entity_metadata.notebook_id                     AS notebook_id,
                entity_metadata.dashboard_id                    AS dashboard_id,
                entity_metadata.sql_query_id                    AS query_id,
-               entity_metadata.genie_space_id                  AS genie_space_id,
-               entity_metadata.app_id                          AS app_id,
+               {_m('genie_space_id')} AS genie_space_id,
+               {_m('app_id')} AS app_id,
                MAX(event_date) AS last_write
         FROM system.access.table_lineage
         WHERE target_table_full_name = :t
@@ -804,8 +826,8 @@ def table_readers(table: str, days: int = 90) -> list[dict]:
                entity_metadata.notebook_id                     AS notebook_id,
                entity_metadata.dashboard_id                    AS dashboard_id,
                entity_metadata.sql_query_id                    AS query_id,
-               entity_metadata.genie_space_id                  AS genie_space_id,
-               entity_metadata.app_id                          AS app_id,
+               {_m('genie_space_id')} AS genie_space_id,
+               {_m('app_id')} AS app_id,
                MAX(event_date) AS last_read
         FROM system.access.table_lineage
         WHERE source_table_full_name = :t

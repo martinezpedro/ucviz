@@ -277,7 +277,7 @@ def current_user() -> dict:
 #     installer into the deployed source (query identity, admin groups, where
 #     the settings file lives). Read-only at runtime.
 #   * the **settings file** (``settings_path``, a workspace file outside the
-#     deployed source, e.g. /Workspace/Shared/ucviz_settings/ucviz.yaml) —
+#     deployed source, e.g. /Workspace/Users/<installer>/.ucviz/ucviz/settings/settings.yaml) —
 #     everything an admin changes in the Admin page. The app service principal
 #     reads and writes it, so edits survive restarts, redeploys and installer
 #     re-runs (the installer never overwrites it).

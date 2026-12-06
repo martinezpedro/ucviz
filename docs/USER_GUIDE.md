@@ -162,7 +162,11 @@ link with a colleague who has access to the app.
   are workspace objects, not Unity Catalog objects, so they appear in these
   lines rather than as nodes in the graph. Views are never "written": a Genie space or dashboard querying a
   view shows up under **read by**. With one table selected, **Column lineage**
-  shows which upstream columns feed each of its columns.
+  shows which upstream columns feed each of its columns. Internal objects that
+  Databricks creates behind the scenes (names starting with `__`, such as the
+  `__materialization_…` storage tables of materialized views) are never shown:
+  lineage passes straight through them, so a materialized view links directly to
+  its sources.
 - **Access** — one row per principal per table: **Principal** (with a
   user / group / service principal label), **Access Via** (Direct, inherited
   from Schema or Catalog, or Owner), **Privilege** and **Status**.
@@ -459,6 +463,31 @@ new catalogs appear on their own. With the recommended READ METADATA grant the
 app can already read every catalog; if it can't, **Access Check** says what to
 grant.
 
+### How do I limit which catalogs UCViz shows?
+
+There are two levels:
+
+- **Display filter (Admin page).** List the catalogs in **Admin → Catalog
+  Access**. The catalog picker, the all-catalogs search and Principal Access then
+  show only those. The lineage graph still follows data into other catalogs (a
+  gold table fed from an unlisted bronze catalog still shows that source), and
+  the app's service principal can still read the other catalogs' metadata.
+- **Hard boundary (grants).** Instead of READ METADATA on the metastore, grant
+  `READ METADATA ON CATALOG <catalog>` only on the catalogs the app may see (or
+  run the installer with App access = `per_catalog`). The app then can't see
+  anything else, but each new catalog needs its own grant.
+
+Catalogs bound to other workspaces only (workspace-catalog binding) are never
+visible from this workspace; **Access Check** reports them as not available
+here. Note that grants such as BROWSE to `account users` also let the app list
+those catalogs.
+
+### Why does Databricks ask me to "allow" UCViz the first time?
+
+The app uses your sign-in for a few things: showing the names of Genie spaces
+and dashboards you can see, and checking your own group memberships. Databricks
+asks each person once per app to allow that. The app stays read-only.
+
 ### How do I give more people access to UCViz?
 
 Either add them under **Compute → Apps → ucviz → Permissions** (**Can Use**),
@@ -551,8 +580,9 @@ GRANT READ METADATA ON METASTORE TO `<app-sp-application-id>`;
   granted explicitly. Databricks recommends it only for trusted principals, so
   grant **Can Use** on the app only to people who should see who has access
   to what.
-- The app saves Admin settings to `/Workspace/Shared/<app>_settings/` (the
-  installer gives the app's service principal Can Manage on that folder).
+- The app saves Admin settings to `.ucviz/<app>/settings/` in the home folder
+  of whoever ran the installer. Only that person, workspace admins, the admin
+  group and the app's service principal can open it.
 - Bind a SQL warehouse to the app as the resource `sql-warehouse-id`.
 - Keep the app's **user authorization** with the `sql` and `genie` scopes
   enabled (`genie` lets UCViz show the names of Genie spaces you can see) — the

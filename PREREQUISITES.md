@@ -31,10 +31,9 @@ SQL warehouse and the lineage-tracking REST API — it never writes data.
   UCViz show the names of Genie spaces the signed-in user can see when the app's service
   principal can't (lineage records Genie spaces by ID only).
 - **Python dependencies** (`requirements.txt`), installed at build time:
-  `databricks-sdk>=0.29`, `databricks-sql-connector>=3.1`, `streamlit>=1.37`
-  (needed for `st.fragment` / `st.rerun(scope=…)`), `streamlit-extras>=0.4`,
-  `pandas>=2.0`, `networkx>=3.1`, `plotly>=5.22`, **`streamlit-flow-component>=1.6`**
-  (the React-Flow lineage graph), `pyyaml>=6.0`.
+  `streamlit==1.67.0` and **`streamlit-flow-component==1.6.1`** (the React-Flow
+  lineage graph), pinned to the tested versions, plus `databricks-sdk>=0.29`,
+  `databricks-sql-connector>=3.1`, `pandas>=2.0`, `networkx>=3.1`, `pyyaml>=6.0`.
 
 ## 3. Identity & auth model
 

@@ -838,8 +838,8 @@ def sidebar(cfg, viewer, qp):
         max_hops = st.slider("Max hops", 1, 10, int(cfg.get("max_hops", 5)),
                              key="sel_max_hops", label_visibility="collapsed")
 
-    # The display filters (Layer / Group) live in the results fragment so
-    # changing them reruns only the results — not this catalog→table cascade.
+    # The display filters (Layer / Group / Multi-select) are drawn later by
+    # results_sidebar(), below this cascade.
     return selected, catalog, schema, tables, max_hops, mode, direction
 
 
@@ -935,18 +935,11 @@ def narrow_large_schema(viewer, catalog, schema, base, limit, cfg):
 
 
 # --------------------------------------------------------------------------- #
-# Results fragment
-#
-# Wrapping the display filters + focus banner + tabs in a fragment means that
-# changing a filter, clicking a graph node, or hitting "Show all" reruns ONLY
-# this block — not the whole app, and never the (already-cached) data fetch.
-# The catalog→schema→table→hops cascade stays outside so it still triggers a
-# full rerun when the underlying data actually needs to change.
+# Results: display filters, focus banner and tabs. Reruns re-render this from
+# the cached data, so changing a filter or clicking a node stays fast.
 # --------------------------------------------------------------------------- #
-@st.fragment
-def render_results(graph, chain, tags_summary, perms, pii_findings, health,
-                   tables, progressive=False, viewer="", scope=(None, None),
-                   health_notes=None, days=90):
+def results_sidebar(perms):
+    """Display filters in the sidebar (Layer, Group, Multi-select)."""
     with st.sidebar:
         st.markdown('<div class="uc-header">Filter by Layer</div>',
                     unsafe_allow_html=True)
@@ -967,6 +960,17 @@ def render_results(graph, chain, tags_summary, perms, pii_findings, health,
         st.divider()
         st.caption("New here? See **Help → User Guide** (left nav) for what "
                    "each control and tab does.")
+    return layer_choice, group_choice, multi
+
+
+# Not an st.fragment: a fragment rerun (fired by the graph's first event)
+# racing the full-app st.rerun() on table pick sent deltas to containers the
+# browser had already rebuilt ("Bad delta path index ..."), blanking the page.
+# Every graph click already reruns the app, and all data here is cached.
+def render_results(graph, chain, tags_summary, perms, pii_findings, health,
+                   tables, progressive=False, viewer="", scope=(None, None),
+                   health_notes=None, days=90, filters=("All Layers", "All Groups", False)):
+    layer_choice, group_choice, multi = filters
     layer_filter = LAYER_FILTERS[layer_choice]
 
     # Selection is a SET of nodes. streamlit-flow only reports one clicked node
@@ -1308,20 +1312,18 @@ def main():
         health = pd.DataFrame()
     h_stats = health_stats(health)
 
-    # Stats reflect the whole scope and don't depend on the display filters, so
-    # they render once here, outside the fragment.
+    # Stats reflect the whole scope and don't depend on the display filters.
     render_stats(l_stats, p_stats, t_stats, pii_st, h_stats)
 
-    # Everything filter/focus-driven lives in a fragment: changing a filter or
-    # clicking a node reruns only the results, keeping the cascade + cached data.
     # The grants tab follows the catalog/schema the table lives in when a
     # single table is picked under "All catalogs".
     if scope_catalog is None and not schema_mode and selected.count(".") == 2:
         scope = (selected.split(".")[0], selected.split(".")[1])
     else:
         scope = (scope_catalog, scope_schema)
+    filters = results_sidebar(perms)
     render_results(graph, chain, tags_summary, perms, pii_findings, health,
-                   tables, progressive, viewer, scope, health_notes, days)
+                   tables, progressive, viewer, scope, health_notes, days, filters)
 
 
 # Executed by st.navigation in app.py (the entrypoint router).

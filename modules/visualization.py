@@ -103,11 +103,18 @@ def build_flow_elements(graph, focus=None, palette=None):
             # fill); long names truncated so they don't wrap the node.
             short_cat = catalog if len(catalog) <= 24 else catalog[:23] + "…"
             content = f"{content}\n\n*{short_cat.replace('_', chr(92) + '_')}*"
+        # Per-side borders only, never the ``border`` shorthand: the graph
+        # updates in place, and React re-applying a shorthand wipes the
+        # catalog stripe on the left side.
+        side = (f"3px solid {accent}" if focused
+                else "1px solid rgba(0,0,0,0.25)")
         style = {
             "background": color,
             "color": text_color,
-            "border": (f"3px solid {accent}" if focused
-                       else "1px solid rgba(0,0,0,0.25)"),
+            "borderTop": side,
+            "borderRight": side,
+            "borderBottom": side,
+            "borderLeft": (f"8px solid {cat_colors[catalog]}" if catalog else side),
             "borderRadius": "8px",
             "fontFamily": "monospace",
             "fontSize": "12px",
@@ -116,8 +123,6 @@ def build_flow_elements(graph, focus=None, palette=None):
             "width": 210,
             "boxShadow": (f"0 0 0 3px {accent}55" if focused else "none"),
         }
-        if catalog:
-            style["borderLeft"] = f"8px solid {cat_colors[catalog]}"
         nodes.append(StreamlitFlowNode(
             id=n, pos=pos_map.get(n, (0, 0)), data={"content": content},
             node_type="default", source_position="right",

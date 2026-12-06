@@ -383,7 +383,7 @@ Logs: `databricks apps logs ucviz -p ucviz` (add `--tail-lines 200` for more).
 | `layer_rules` | bronze/silver/gold/… | Name substring → layer, first match wins. |
 | `tag_roles` | domain / sensitivity / abac keys | Which tag keys color as which role. |
 | `high_sensitivity_values` | `pii, high, restricted, …` | Tag values shown in red. |
-| `settings_path` | `""` | Workspace file for Admin-page settings (the Quick install sets `/Workspace/Shared/<app>_settings/settings.yaml`). Empty = Admin saves are off. |
+| `settings_path` | `""` | Workspace file for Admin-page settings (the Quick install sets `/Workspace/Users/<you>/.ucviz/<app>/settings/settings.yaml`). Empty = Admin saves are off. |
 
 ### Admin settings file
 
@@ -394,10 +394,24 @@ The Admin page saves `catalogs`, `max_hops`, `max_graph_tables`, `lineage_days`,
 survives restarts, redeploys and installer re-runs (the installer only writes
 it on the first install, or when *reset_settings* = `yes`).
 
-For a manual install: create the folder (for example
-`/Workspace/Shared/ucviz_settings`), give the app's service principal **Can
-Manage** on it (folder → Share), and set `settings_path` to
-`/Workspace/Shared/ucviz_settings/settings.yaml` before step 7.
+Where the installer puts things: the deployed source in
+`/Workspace/Users/<you>/.ucviz/<app>/app` and the settings file in
+`/Workspace/Users/<you>/.ucviz/<app>/settings`, in the home folder of whoever
+runs the installer. Nothing goes under `/Workspace/Shared`, because every
+workspace user can edit anything there. The folder is visible only to you,
+workspace admins and the admin group (Can Manage); the app's service principal
+gets Can Read on the app folder and Can Manage on the settings folder. If another admin runs the
+installer later, the current settings move to their folder automatically.
+Versions before Dec 2026 used `/Workspace/Shared/<app>_app` and
+`/Workspace/Shared/<app>_settings`; the installer moves the settings and
+deletes those folders after a successful deploy. Versions without a settings
+file kept the Admin page's catalogs and limits in the deployed config; the first
+upgrade starts the settings file from those values, not from the installer boxes.
+
+For a manual install: create a folder outside `/Workspace/Shared` (for example
+`/Workspace/Users/<you>/.ucviz/ucviz/settings`), give the app's service
+principal **Can Manage** on it (folder → Share), and set `settings_path` to
+`<that folder>/settings.yaml` before step 7.
 
 ## What gets installed
 

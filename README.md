@@ -183,7 +183,9 @@ take up to ~1 hour to show the new edges.
 - **Config persistence:** the Admin page saves catalogs, limits, layer rules
   and tag roles (as the app SP) to a workspace file outside the deployed source
   (`settings_path`, created by the installer), so edits survive restarts,
-  redeploys and installer re-runs.
+  redeploys and installer re-runs. The deployed source and the settings live in
+  `.ucviz/<app>/` in the installer's home folder, never in `/Workspace/Shared`
+  (editable by every user); only the admin group and the app SP have access.
 - **Admin gate:** access to the Admin page checks the signed-in user's direct
   SCIM groups against `admin_groups` and fails closed (denied) when groups
   can't be resolved.
