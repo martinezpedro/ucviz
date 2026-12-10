@@ -520,6 +520,43 @@ The "For administrators" tab lists what each check needs.
 
 ## For administrators
 
+### Before you install (prerequisites)
+
+Check these before you start. The install takes about 15 minutes, plus one
+grant from a metastore admin.
+
+**Workspace and platform**
+
+| Requirement | Why |
+|---|---|
+| Unity Catalog enabled on the workspace | Everything UCViz shows comes from Unity Catalog. |
+| Databricks Apps enabled, with **user authorization** available | UCViz runs as a Databricks App and uses the `sql` and `genie` scopes. |
+| **Serverless** compute (or a Unity Catalog cluster) to run the installer notebook | The installer is a notebook. |
+| A **SQL warehouse** (serverless or pro) | All metadata queries run through it; the installer binds it to the app. |
+| System schemas **`system.access`** and **`system.lakeflow`** enabled in the account | Lineage, and job and pipeline names. An account admin enables system schemas. |
+| The workspace can reach `github.com` | The installer comes from a Git folder of the public repo. If outbound access is blocked, import the repo as a ZIP instead. |
+
+**People**
+
+| Who | What they do |
+|---|---|
+| **Workspace admin** | Runs the installer. It must be a workspace admin: the installer creates the app, puts its files in the app's own service principal folder and sets the app's permissions. |
+| **Metastore admin** | Runs `GRANT READ METADATA ON METASTORE` and the system-table grants for the app. The installer prints the exact SQL; if the person running it is a metastore admin, it's applied automatically. |
+| **Security team** | Signs off that the app's service principal holds READ METADATA, which lets it see everyone's grants (never table data), and agrees who gets Can Use on the app. |
+
+**Decide before you run it**
+
+- **Admin group:** the group that manages the app and can open the Admin page.
+  Use a group, not a person, so the app doesn't depend on any one account.
+- **Users:** the group (or emails) that get Can Use. Everyone with Can Use sees
+  who has access to what in the catalogs the app can read.
+- **Catalogs:** `all`, or a list. You can change this later in the Admin page.
+- **Optional extras:** the grants that let Table Health use Data
+  Classification, data quality results and table sizes (two of those tables hold
+  sample data values, so check with your security team), and whether to make
+  the app's service principal a workspace admin so Principal Access can follow
+  users' group memberships.
+
 ### Install, update or remove
 
 UCViz is installed from a notebook, no CLI needed (full steps in `INSTALL.md`
@@ -547,17 +584,23 @@ in the repository):
    done, and the exact SQL for any grant your account couldn't make (READ
    METADATA and the `system.access` grants need a metastore admin).
 
-**Update:** Git folder → **Pull**, then **Run all** again — settings saved in
-the Admin page are kept. **Change catalogs:** in the app, **Admin → Catalog
+**Update:** Git folder → **Pull**, then **Run all** again as a workspace
+admin, with the same app name — settings saved in the Admin page are kept.
+Updating from an older version also moves the app's files into the app's own
+folder and removes the old ones. **Change catalogs:** in the app, **Admin → Catalog
 Access**. **Remove:** Action = `uninstall`, **Run all**.
 
 **Moving from MANAGE to READ METADATA** (installs before Dec 2026): run the
 installer with App access = `read_metadata`, confirm **Admin → Access Check**,
-then the catalog owner (or a metastore admin) revokes the old grants:
+then the catalog owner (or a metastore admin) revokes the old grants on each
+catalog the first install covered:
 
 ```sql
 REVOKE MANAGE ON CATALOG <catalog> FROM `<app-sp-application-id>`;
+REVOKE BROWSE, USE CATALOG, USE SCHEMA ON CATALOG <catalog> FROM `<app-sp-application-id>`;
 ```
+
+Run **Access Check** again afterwards; every catalog should still show Granted.
 
 ### What the app needs
 
@@ -569,6 +612,10 @@ GRANT USE SCHEMA  ON SCHEMA  system.access TO `<app-sp-application-id>`;
 GRANT SELECT ON TABLE system.access.table_lineage  TO `<app-sp-application-id>`;
 GRANT SELECT ON TABLE system.access.column_lineage TO `<app-sp-application-id>`;
 GRANT USE SCHEMA  ON SCHEMA  system.information_schema TO `<app-sp-application-id>`;
+-- job and pipeline names (read-only):
+GRANT USE SCHEMA  ON SCHEMA  system.lakeflow TO `<app-sp-application-id>`;
+GRANT SELECT ON TABLE system.lakeflow.jobs      TO `<app-sp-application-id>`;
+GRANT SELECT ON TABLE system.lakeflow.pipelines TO `<app-sp-application-id>`;
 -- metadata for every current and future catalog (read-only, no data access):
 GRANT READ METADATA ON METASTORE TO `<app-sp-application-id>`;
 ```

@@ -11,7 +11,7 @@ SQL warehouse and the lineage-tracking REST API — it never writes data.
 - **Databricks workspace with Unity Catalog enabled** (the whole app is UC-centric).
 - **Databricks Apps enabled** on the workspace (UCViz is deployed as a Databricks App).
 - **A running SQL warehouse** (serverless or pro) — all metadata queries run through it.
-- **UC system tables**: the **`system.access`** schema must be enabled in the account
+- **UC system tables**: the **`system.access`** and **`system.lakeflow`** schemas must be enabled in the account
   (system schemas are opt-in) for the SQL lineage path and the Admin → Connection Test.
   The real-time graph uses the lineage REST API and works even before `system.access` is on.
 - **UC lineage capture** (on by default) — the graph only shows lineage that UC actually
@@ -60,6 +60,10 @@ GRANT USE SCHEMA  ON SCHEMA  system.access TO `<app-sp-application-id>`;
 GRANT SELECT ON TABLE system.access.table_lineage  TO `<app-sp-application-id>`;
 GRANT SELECT ON TABLE system.access.column_lineage TO `<app-sp-application-id>`;
 GRANT USE SCHEMA  ON SCHEMA  system.information_schema TO `<app-sp-application-id>`;
+-- job and pipeline names for "written by" / "read by" (read-only):
+GRANT USE SCHEMA  ON SCHEMA  system.lakeflow TO `<app-sp-application-id>`;
+GRANT SELECT ON TABLE system.lakeflow.jobs      TO `<app-sp-application-id>`;
+GRANT SELECT ON TABLE system.lakeflow.pipelines TO `<app-sp-application-id>`;
 -- read-only metadata for every current and future catalog, including other
 -- principals' grants (Access tab, Catalog & Schema Grants, Principal Access).
 -- Needs a metastore admin:
