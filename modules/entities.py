@@ -1,12 +1,12 @@
 """Display names for the workspace objects that read or write UC tables.
 
-Lineage records jobs, pipelines, Genie spaces, dashboards, SQL queries and apps
+Lineage records jobs, pipelines, Genie agents, dashboards, SQL queries and apps
 by ID only. These are workspace objects, not Unity Catalog objects, so UCViz
 shows them as *readers/writers* of tables (never as graph nodes) — by name.
 
 * Jobs, pipelines — ``system.lakeflow.jobs`` / ``system.lakeflow.pipelines``
   (one SQL query each), falling back to the Jobs / Pipelines REST APIs.
-* Genie spaces, dashboards, SQL queries — their REST APIs.
+* Genie agents, dashboards, SQL queries — their REST APIs.
 * Apps — the Apps list, matched by ID.
 * Notebooks — no lookup by ID exists; they keep their (linked) ID.
 
@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from modules.db import run_query
 
 _REST = {
-    "Genie space": ("/api/2.0/genie/spaces/{id}", "title"),
+    "Genie agent": ("/api/2.0/genie/spaces/{id}", "title"),
     "Dashboard": ("/api/2.0/lakeview/dashboards/{id}", "display_name"),
     "SQL query": ("/api/2.0/sql/queries/{id}", "display_name"),
     "Job": ("/api/2.1/jobs/get?job_id={id}", "settings.name"),
@@ -48,11 +48,11 @@ def _lakeflow(kind: str, ids: list[str]) -> dict:
             if r.get("name")}
 
 
-_VIEWER_KINDS = ("Genie space", "Dashboard", "SQL query")
+_VIEWER_KINDS = ("Genie agent", "Dashboard", "SQL query")
 
 
 def _viewer_rest(kind: str, item_id: str, token: str):
-    """GET a Genie space / dashboard / query name with the viewer's token."""
+    """GET a Genie agent / dashboard / query name with the viewer's token."""
     import json
     import urllib.request
 
@@ -70,7 +70,7 @@ def _viewer_rest(kind: str, item_id: str, token: str):
 def resolve_names(items, viewer_token: str | None = None) -> dict:
     """``{(kind, id): name}`` for ``items`` = iterable of {kind, id} dicts.
 
-    Names are looked up as the app's service principal; Genie spaces,
+    Names are looked up as the app's service principal; Genie agents,
     dashboards and queries it can't see are retried with ``viewer_token`` (the
     signed-in user's token, ``genie`` / ``sql`` scopes), so each person sees
     the names of the objects they're allowed to see.

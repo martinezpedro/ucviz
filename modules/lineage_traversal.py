@@ -176,7 +176,7 @@ def list_tables_in_schema(catalog: str, schema: str) -> list[str]:
 
 # A lineage row is a *write* by its entity only when the target is a real table
 # and the access was direct. Rows whose target is a VIEW come from querying the
-# view (view expansion): a Genie space, app or dashboard reading through it,
+# view (view expansion): a Genie agent, app or dashboard reading through it,
 # not writing it.
 _WRITE_COND = ("coalesce(direct_access, true) AND coalesce(target_type, 'TABLE') "
                "NOT IN ('VIEW', 'METRIC_VIEW')")
@@ -387,7 +387,7 @@ def _edge_via(r) -> dict | None:
     """What wrote a lineage edge: job / pipeline / notebook / dashboard / query."""
     for kind, col in (("Pipeline", "pipeline_id"), ("Job", "job_id"),
                       ("Notebook", "notebook_id"), ("Dashboard", "dashboard_id"),
-                      ("Genie space", "genie_space_id"), ("SQL query", "query_id"),
+                      ("Genie agent", "genie_space_id"), ("SQL query", "query_id"),
                       ("App", "app_id")):
         v = r.get(col)
         if v is not None and str(v) not in ("", "nan", "None"):
@@ -813,7 +813,7 @@ def table_writers(table: str, days: int = 90) -> list[dict]:
 
 
 def table_readers(table: str, days: int = 90) -> list[dict]:
-    """What reads ``table``: Genie spaces, dashboards, apps, jobs, notebooks...
+    """What reads ``table``: Genie agents, dashboards, apps, jobs, notebooks...
 
     Every lineage row with the table as its *source* — including reads through
     a view and queries that write nothing (``target`` NULL). Most recent first.

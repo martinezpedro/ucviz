@@ -188,7 +188,7 @@ def _entity_names(viewer: str, keys: tuple, _token: str | None) -> dict:
 
 
 def _named(items) -> dict:
-    """Names for the jobs / Genie spaces / ... in ``items`` (cached)."""
+    """Names for the jobs / Genie agents / ... in ``items`` (cached)."""
     keys = tuple(sorted({(i["kind"], str(i["id"])) for i in items or []
                          if i and i.get("kind") and i.get("id")}))
     if not keys:
@@ -456,7 +456,7 @@ def render_chain(chain, tags_summary):
 _ENTITY_PATHS = {
     "Pipeline": "/pipelines/{id}", "Job": "/jobs/{id}",
     "Notebook": "/#notebook/{id}", "Dashboard": "/dashboardsv3/{id}",
-    "Genie space": "/genie/rooms/{id}", "SQL query": "/sql/editor/{id}",
+    "Genie agent": "/genie/rooms/{id}", "SQL query": "/sql/editor/{id}",
     "App": None,
 }
 

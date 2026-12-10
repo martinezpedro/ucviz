@@ -157,10 +157,10 @@ link with a colleague who has access to the app.
   selection. Below the graph, **Lineage Chain** lists every hop as text, with
   the job, pipeline, notebook, dashboard or query that wrote it (linked when
   possible). Under it, **written by** lists what writes the picked table, and
-  **read by** lists what reads it — Genie spaces, dashboards, apps, jobs and
+  **read by** lists what reads it — Genie agents, dashboards, apps, jobs and
   notebooks, by name (a name the app isn't allowed to see shows its ID). These
   are workspace objects, not Unity Catalog objects, so they appear in these
-  lines rather than as nodes in the graph. Views are never "written": a Genie space or dashboard querying a
+  lines rather than as nodes in the graph. Views are never "written": a Genie agent or dashboard querying a
   view shows up under **read by**. With one table selected, **Column lineage**
   shows which upstream columns feed each of its columns. Internal objects that
   Databricks creates behind the scenes (names starting with `__`, such as the
@@ -484,7 +484,7 @@ those catalogs.
 
 ### Why does Databricks ask me to "allow" UCViz the first time?
 
-The app uses your sign-in for a few things: showing the names of Genie spaces
+The app uses your sign-in for a few things: showing the names of Genie agents
 and dashboards you can see, and checking your own group memberships. Databricks
 asks each person once per app to allow that. The app stays read-only.
 
@@ -586,7 +586,7 @@ GRANT READ METADATA ON METASTORE TO `<app-sp-application-id>`;
   it. Run the installer as a workspace admin.
 - Bind a SQL warehouse to the app as the resource `sql-warehouse-id`.
 - Keep the app's **user authorization** with the `sql` and `genie` scopes
-  enabled (`genie` lets UCViz show the names of Genie spaces you can see) — the
+  enabled (`genie` lets UCViz show the names of Genie agents you can see) — the
   Admin page uses it to check the signed-in user's groups.
 - Grant **Can Use** on the app only to the people who should see
   who-has-access-to-what.

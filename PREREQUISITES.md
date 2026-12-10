@@ -28,8 +28,8 @@ SQL warehouse and the lineage-tracking REST API — it never writes data.
   (`query_identity: app`) data queries ignore the viewer's token, but the **Admin-page group
   check** runs `is_member()` / `is_account_group_member()` as the viewer. (With
   `query_identity: viewer` the token also runs every query.) The **`genie`** scope lets
-  UCViz show the names of Genie spaces the signed-in user can see when the app's service
-  principal can't (lineage records Genie spaces by ID only).
+  UCViz show the names of Genie agents the signed-in user can see when the app's service
+  principal can't (lineage records Genie agents by ID only).
 - **Python dependencies** (`requirements.txt`), installed at build time:
   `streamlit==1.67.0` and **`streamlit-flow-component==1.6.1`** (the React-Flow
   lineage graph), pinned to the tested versions, plus `databricks-sdk>=0.29`,

@@ -366,7 +366,7 @@ spec = A.App(
     name=APP_NAME,
     description="Unity Catalog lineage and access visualizer (read-only)",
     resources=[resource],
-    # sql: the Admin sign-in check (and viewer mode); genie: show Genie space
+    # sql: the Admin sign-in check (and viewer mode); genie: show Genie agent
     # names the app's service principal can't see, using the user's own access.
     user_api_scopes=["sql", "genie"],
 )
