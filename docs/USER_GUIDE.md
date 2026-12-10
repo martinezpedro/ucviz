@@ -532,7 +532,7 @@ in the repository):
 | Box | What to enter |
 |---|---|
 | Catalogs | What the app shows at first: `all` (default) = every catalog the app can see, including ones created later, or a comma-separated list. Change it later in **Admin → Catalog Access** without reinstalling. |
-| Admin group | Optional. Group allowed into the Admin page; it also gets Can Manage on the app. Empty = workspace `admins`, `metastore_admins` and `account admins` only. |
+| Admin group | Recommended. Group allowed into the Admin page; it also gets Can Manage on the app, so the app is managed by a group rather than a person. Empty = workspace `admins`, `metastore_admins` and `account admins` only. |
 | Users | Who may use the app (Can Use): a group, or comma-separated user emails. |
 | SQL warehouse | Name or ID; empty = a running serverless warehouse. |
 | App name | Default `ucviz`. |
@@ -580,9 +580,10 @@ GRANT READ METADATA ON METASTORE TO `<app-sp-application-id>`;
   granted explicitly. Databricks recommends it only for trusted principals, so
   grant **Can Use** on the app only to people who should see who has access
   to what.
-- The app saves Admin settings to `.ucviz/<app>/settings/` in the home folder
-  of whoever ran the installer. Only that person, workspace admins, the admin
-  group and the app's service principal can open it.
+- The app's source and Admin settings live in the app's own service principal
+  home (`/Workspace/Users/<app-sp-id>/ucviz/`), so nothing depends on the person
+  who installed it. Only the app, workspace admins and the admin group can open
+  it. Run the installer as a workspace admin.
 - Bind a SQL warehouse to the app as the resource `sql-warehouse-id`.
 - Keep the app's **user authorization** with the `sql` and `genie` scopes
   enabled (`genie` lets UCViz show the names of Genie spaces you can see) — the

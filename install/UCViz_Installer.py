@@ -92,17 +92,21 @@ DEMO_SCHEMAS = ["ucviz_demo_bronze", "ucviz_demo_silver", "ucviz_demo_gold"]
 _nb = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
 _nb = _nb if _nb.startswith("/Workspace") else "/Workspace" + _nb
 REPO_ROOT = os.path.dirname(os.path.dirname(_nb))
-# Both folders live in the installer's home, not /Workspace/Shared: everything
-# under Shared is editable by every workspace user and can't opt out. Home
-# folders are private to their owner and workspace admins; the installer adds
-# the admin group (Can Manage) and the app's SP (Can Manage on settings only).
-BASE_DIR = f"/Workspace/Users/{me.user_name}/.ucviz/{APP_NAME}"
-DEPLOY_DIR = f"{BASE_DIR}/app"
-# Admin-page settings live outside the deploy folder (which is replaced on
-# every run), so they survive updates.
-SETTINGS_DIR = f"{BASE_DIR}/settings"
-SETTINGS_PATH = f"{SETTINGS_DIR}/settings.yaml"
-# Earlier versions used these shared folders; they are moved and removed.
+# The app's source and its Admin settings live in the home folder of the app's
+# OWN service principal (/Workspace/Users/<app-sp-id>/ucviz), not in a person's
+# home or /Workspace/Shared:
+#   * nothing depends on whoever ran the installer — if they leave, the app is
+#     unaffected; the folder is removed only when the app is uninstalled;
+#   * only the app and workspace admins can open it (plus the admin group);
+#   * Databricks recommends service principals, not users, for production
+#     deployments. Writing there needs a workspace admin to run the installer.
+def app_paths(sp_id):
+    base = f"/Workspace/Users/{sp_id}/ucviz"
+    return base, f"{base}/app", f"{base}/settings", f"{base}/settings/settings.yaml"
+
+
+# Earlier versions used these folders; settings are moved and the folders removed:
+# /Workspace/Shared (Oct–Nov 2026) and the installer's home (Dec 2026).
 LEGACY_DIRS = [f"/Workspace/Shared/{APP_NAME}_app", f"/Workspace/Shared/{APP_NAME}_settings"]
 
 
@@ -115,24 +119,40 @@ def _exists(path):
 
 
 def previous_install():
-    """(source folder, settings file, deployed config) of the app's current
-    deployment, if any."""
+    """(source folder, settings file, deployed config, app SP id) of the app's
+    current deployment, if any."""
     try:
         a = w.apps.get(APP_NAME)
     except NotFound:
-        return None, None, {}
+        return None, None, {}, None
+    sp_id = a.service_principal_client_id
     src = ((a.active_deployment.source_code_path if a.active_deployment else None)
            or a.default_source_code_path)
     if not src:
-        return None, None, {}
+        return None, None, {}, sp_id
     try:
         prev = yaml.safe_load(w.workspace.download(f"{src}/config/app_config.yaml").read()) or {}
     except Exception:
-        return src, None, {}
-    return src, (prev.get("settings_path") or None), prev
+        return src, None, {}, sp_id
+    return src, (prev.get("settings_path") or None), prev, sp_id
 
 
-PREV_SRC, PREV_SETTINGS, PREV_CFG = previous_install()
+PREV_SRC, PREV_SETTINGS, PREV_CFG, PREV_SP = previous_install()
+
+
+def old_app_dirs():
+    """Folders earlier versions used for this app (to move from and remove)."""
+    dirs = [d for d in LEGACY_DIRS if _exists(d)]
+    for p in (PREV_SRC, PREV_SETTINGS):
+        # Dec 2026 layout: /Workspace/Users/<person>/.ucviz/<app>/{app,settings}
+        m = re.match(r"^(/Workspace/Users/[^/]+/\.ucviz/[^/]+)/", p or "")
+        if m and _exists(m.group(1)):
+            dirs.append(m.group(1))
+        elif p and p.startswith("/Workspace/Shared/"):
+            d = p if p == PREV_SRC else os.path.dirname(p)
+            if _exists(d):
+                dirs.append(d)
+    return list(dict.fromkeys(dirs))
 
 results = []    # (step, status, detail)
 manual_sql = [] # grants the runner couldn't make, to forward to an admin
@@ -145,8 +165,7 @@ def step(name, status, detail=""):
 
 if not re.fullmatch(r"[a-z0-9-]{2,30}", APP_NAME):
     raise ValueError("app_name: 2–30 characters, lowercase letters, numbers and '-' only.")
-print(f"Running as {me.user_name}\nRepo: {REPO_ROOT}\nDeploy folder: {DEPLOY_DIR}\n"
-      f"Settings: {SETTINGS_PATH}\nApp: {APP_NAME}")
+print(f"Running as {me.user_name}\nRepo: {REPO_ROOT}\nApp: {APP_NAME}")
 
 # COMMAND ----------
 
@@ -173,14 +192,14 @@ if ACTION == "uninstall":
     if DEMO:
         drop_demo()
         step("Remove demo data", "OK")
+    folders = old_app_dirs()
+    if PREV_SP and _exists(app_paths(PREV_SP)[0]):
+        folders.insert(0, app_paths(PREV_SP)[0])
     try:
         w.apps.delete(APP_NAME)
         step("Delete app", "OK", APP_NAME)
     except Exception as e:
         step("Delete app", "SKIPPED", str(e)[:200])
-    folders = [BASE_DIR] + [d for d in LEGACY_DIRS if _exists(d)]
-    if PREV_SETTINGS and not PREV_SETTINGS.startswith(BASE_DIR + "/"):
-        folders.append(os.path.dirname(PREV_SETTINGS))
     for folder in dict.fromkeys(folders):
         try:
             w.workspace.delete(folder, recursive=True)
@@ -371,6 +390,16 @@ SP = app.service_principal_client_id
 SP_NAME = app.service_principal_name
 step("App service principal", "OK", f"{SP_NAME} ({SP})")
 
+BASE_DIR, DEPLOY_DIR, SETTINGS_DIR, SETTINGS_PATH = app_paths(SP)
+try:
+    w.workspace.mkdirs(SETTINGS_DIR)
+except Exception as e:
+    raise PermissionError(
+        f"Couldn't create {BASE_DIR}, the app's own folder (in its service principal's "
+        "home). Run this installer as a workspace admin. Nothing else was changed "
+        f"beyond creating/updating the app. Details: {str(e)[:200]}") from e
+step("App folder", "OK", f"{BASE_DIR} — belongs to the app's service principal, not a person")
+
 # COMMAND ----------
 
 # MAGIC %md ## 3. Copy the app source and write its configuration
@@ -454,8 +483,9 @@ step("Copy app source", "OK", f"{copied} files → {DEPLOY_DIR}")
 step("Configuration", "OK", f"admin_groups={cfg['admin_groups']}, query_identity={QUERY_IDENTITY}, "
      f"app_access={APP_ACCESS}")
 
-# Folder access: the app's SP reads and writes the settings file (Admin page
-# saves); the admin group can manage both folders. Nobody else can see them.
+# Folder access: the folder is in the app SP's own home, so the SP already
+# manages it and only workspace admins can open it. The explicit grants below
+# make that visible; the admin group gets Can Manage. Nobody else can see it.
 from databricks.sdk.service.workspace import (WorkspaceObjectAccessControlRequest,
                                               WorkspaceObjectPermissionLevel)
 
@@ -572,22 +602,17 @@ state = dep.status.state.value if dep.status and dep.status.state else "UNKNOWN"
 step("Deploy", "OK" if state == "SUCCEEDED" else "FAILED",
      (dep.status.message or "") if dep.status else "")
 
-# Remove the folders earlier versions kept under /Workspace/Shared (editable by
-# every user), now that the app runs from the private folder.
+# Remove the folders earlier versions used (/Workspace/Shared, or a person's
+# home), now that the app runs from its own folder.
 if state == "SUCCEEDED":
-    old_dirs = list(LEGACY_DIRS)
-    if PREV_SRC and PREV_SRC.startswith("/Workspace/Shared/"):
-        old_dirs.append(PREV_SRC)
-    if PREV_SETTINGS and PREV_SETTINGS.startswith("/Workspace/Shared/"):
-        old_dirs.append(os.path.dirname(PREV_SETTINGS))
-    for d in dict.fromkeys(old_dirs):
-        if d in (DEPLOY_DIR, SETTINGS_DIR) or not _exists(d):
+    for d in old_app_dirs():
+        if d.startswith(BASE_DIR) or BASE_DIR.startswith(d):
             continue
         try:
             w.workspace.delete(d, recursive=True)
-            step("Remove old shared folder", "OK", d)
+            step("Remove old app folder", "OK", d)
         except Exception as e:
-            step("Remove old shared folder", "WARNING", f"{d}: {str(e)[:160]} — delete it by hand")
+            step("Remove old app folder", "WARNING", f"{d}: {str(e)[:160]} — delete it by hand")
 
 # COMMAND ----------
 
@@ -595,8 +620,9 @@ if state == "SUCCEEDED":
 
 # COMMAND ----------
 
-acl = [A.AppAccessControlRequest(user_name=me.user_name,
-                                 permission_level=A.AppPermissionLevel.CAN_MANAGE)]
+# Managed by the admin group, not by whoever ran the installer (workspace
+# admins can always manage apps). Nobody is removed: this only adds entries.
+acl = []
 # Each entry is a group name or a user's email (contains "@").
 for who in [u.strip() for u in USERS_GROUP.split(",") if u.strip()]:
     key = "user_name" if "@" in who else "group_name"
@@ -605,12 +631,16 @@ for who in [u.strip() for u in USERS_GROUP.split(",") if u.strip()]:
 if ADMIN_GROUP:
     acl.append(A.AppAccessControlRequest(group_name=ADMIN_GROUP,
                                          permission_level=A.AppPermissionLevel.CAN_MANAGE))
-try:
-    w.apps.update_permissions(APP_NAME, access_control_list=acl)
-    step("App permissions", "OK",
-         ", ".join(f"{a.group_name or a.user_name}={a.permission_level.value}" for a in acl))
-except Exception as e:
-    step("App permissions", "FAILED", str(e)[:200])
+if not acl:
+    step("App permissions", "SKIPPED", "no admin group or users given; existing access unchanged "
+         "(workspace admins can always manage the app)")
+else:
+    try:
+        w.apps.update_permissions(APP_NAME, access_control_list=acl)
+        step("App permissions", "OK",
+             ", ".join(f"{a.group_name or a.user_name}={a.permission_level.value}" for a in acl))
+    except Exception as e:
+        step("App permissions", "FAILED", str(e)[:200])
 
 # COMMAND ----------
 

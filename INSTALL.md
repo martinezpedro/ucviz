@@ -383,7 +383,7 @@ Logs: `databricks apps logs ucviz -p ucviz` (add `--tail-lines 200` for more).
 | `layer_rules` | bronze/silver/gold/… | Name substring → layer, first match wins. |
 | `tag_roles` | domain / sensitivity / abac keys | Which tag keys color as which role. |
 | `high_sensitivity_values` | `pii, high, restricted, …` | Tag values shown in red. |
-| `settings_path` | `""` | Workspace file for Admin-page settings (the Quick install sets `/Workspace/Users/<you>/.ucviz/<app>/settings/settings.yaml`). Empty = Admin saves are off. |
+| `settings_path` | `""` | Workspace file for Admin-page settings (the Quick install sets `/Workspace/Users/<app-sp-id>/ucviz/settings/settings.yaml`). Empty = Admin saves are off. |
 
 ### Admin settings file
 
@@ -395,22 +395,26 @@ survives restarts, redeploys and installer re-runs (the installer only writes
 it on the first install, or when *reset_settings* = `yes`).
 
 Where the installer puts things: the deployed source in
-`/Workspace/Users/<you>/.ucviz/<app>/app` and the settings file in
-`/Workspace/Users/<you>/.ucviz/<app>/settings`, in the home folder of whoever
-runs the installer. Nothing goes under `/Workspace/Shared`, because every
-workspace user can edit anything there. The folder is visible only to you,
-workspace admins and the admin group (Can Manage); the app's service principal
-gets Can Read on the app folder and Can Manage on the settings folder. If another admin runs the
-installer later, the current settings move to their folder automatically.
-Versions before Dec 2026 used `/Workspace/Shared/<app>_app` and
-`/Workspace/Shared/<app>_settings`; the installer moves the settings and
-deletes those folders after a successful deploy. Versions without a settings
+`/Workspace/Users/<app-sp-id>/ucviz/app` and the settings file in
+`/Workspace/Users/<app-sp-id>/ucviz/settings`, the home folder of the **app's own
+service principal**. Nothing depends on the person who runs the installer: if
+they leave, the app and its settings are unaffected, and the folder goes away
+only when the app is uninstalled. Only the app, workspace admins and the admin
+group (Can Manage) can open it. Nothing goes under `/Workspace/Shared`, where
+every workspace user can edit everything. This follows Databricks' guidance to
+use service principals, not users, for production deployments. Writing to the
+app's home needs the installer to be run by a **workspace admin**. The app is
+managed by the admin group, not by whoever ran the installer.
+Earlier versions used `/Workspace/Shared/<app>_app` and
+`/Workspace/Shared/<app>_settings`, or `.ucviz/<app>/` in the installer's home;
+the installer moves the settings and deletes those folders after a successful
+deploy. Versions without a settings
 file kept the Admin page's catalogs and limits in the deployed config; the first
 upgrade starts the settings file from those values, not from the installer boxes.
 
-For a manual install: create a folder outside `/Workspace/Shared` (for example
-`/Workspace/Users/<you>/.ucviz/ucviz/settings`), give the app's service
-principal **Can Manage** on it (folder → Share), and set `settings_path` to
+For a manual install: as a workspace admin, create
+`/Workspace/Users/<app-sp-id>/ucviz/settings` (the app's service principal
+already manages its own home), and set `settings_path` to
 `<that folder>/settings.yaml` before step 7.
 
 ## What gets installed

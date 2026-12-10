@@ -89,7 +89,7 @@ admin_groups:
 
 # Workspace file holding the settings admins change in the Admin page
 # (catalogs, limits, layer rules, tag roles). Set by the installer to
-# /Workspace/Users/<installer>/.ucviz/<app>/settings/settings.yaml — outside the deployed source,
+# /Workspace/Users/<app-sp-id>/ucviz/settings/settings.yaml — outside the deployed source,
 # so saves survive restarts, redeploys and installer re-runs. Values there
 # override the defaults in this file. Empty = saving from the Admin page is off.
 settings_path: ""
