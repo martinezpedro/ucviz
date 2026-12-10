@@ -75,6 +75,14 @@ def viewer_email() -> str:
 # --------------------------------------------------------------------------- #
 # Connection
 # --------------------------------------------------------------------------- #
+# Read timeout (seconds) for every request the SQL connector sends. Without it a
+# connection that the network silently dropped blocks a read forever (seen as a
+# page that never finishes); with it the read fails, run_query drops the cached
+# connection and retries once on a new one. Warehouse start-up retries are
+# separate and unaffected.
+SQL_SOCKET_TIMEOUT = 120
+
+
 def _connect(token: str | None):
     """Open a Databricks SQL connection (viewer token, or the app SP)."""
     warehouse_id = os.environ.get("DATABRICKS_WAREHOUSE_ID")
@@ -87,12 +95,14 @@ def _connect(token: str | None):
     http_path = f"/sql/1.0/warehouses/{warehouse_id}"
     if token:
         return sql.connect(
-            server_hostname=hostname, http_path=http_path, access_token=token
+            server_hostname=hostname, http_path=http_path, access_token=token,
+            _socket_timeout=SQL_SOCKET_TIMEOUT,
         )
     return sql.connect(
         server_hostname=hostname,
         http_path=http_path,
         credentials_provider=lambda: _cfg.authenticate,
+        _socket_timeout=SQL_SOCKET_TIMEOUT,
     )
 
 
